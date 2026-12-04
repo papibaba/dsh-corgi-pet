@@ -1,0 +1,5 @@
+# 本地开发 overlay：只加载宿主半边，浏览器半边需要按包名安装才会被 client-modules 发现。
+# 把 name 改成你机器上 lib/index.js 的 file:// URL。
+- insert:
+    - id: dsh-corgi-pet-dev
+      name: '/Users/chenyu/Documents/AI视频制作/AI桌面宠物/dsh-corgi-pet/lib/index.js'

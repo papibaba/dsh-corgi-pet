@@ -1,0 +1,8 @@
+{
+  "butterfly": { "file": "butterfly.webm", "loop": false },
+  "jump": { "file": "jump.webm", "loop": false },
+  "lie": { "file": "lie.webm", "loop": false },
+  "roll": { "file": "roll.webm", "loop": false },
+  "sigh": { "file": "sigh.webm", "loop": false },
+  "spin": { "file": "spin.webm", "loop": false }
+}

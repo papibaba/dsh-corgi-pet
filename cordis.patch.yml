@@ -1,0 +1,5 @@
+# dsh-corgi-pet 的 bundle 配置层：装进 profile 后生效。
+# 行 id 同时是设置命名空间与客户端配置页的键，改这里要同步改 package.json 的 name。
+- insert:
+    - id: dsh-corgi-pet
+      name: dsh-corgi-pet
