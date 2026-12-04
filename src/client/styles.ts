@@ -98,8 +98,6 @@ export const CSS = `
 @keyframes dshc-swap{from{opacity:.55;transform:scale(.985)}to{opacity:1;transform:scale(1)}}
 .dshc-root[data-view="side"] .dshc-imgwrap img,
 .dshc-root[data-view="stand"] .dshc-imgwrap img{height:92px}
-.dshc-root[data-view="sit"] .dshc-imgwrap img{height:85px}
-.dshc-root[data-view="bow"] .dshc-imgwrap img{height:76px}
 .dshc-root[data-view="belly"] .dshc-imgwrap img{height:84px}
 
 /* 眨眼：正视时在眼睛位置盖一条毛色眼睑 */

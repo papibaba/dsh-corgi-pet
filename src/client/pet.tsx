@@ -4,7 +4,7 @@ import React from 'react'
 import type { BubbleAction, PetSnapshot } from '../types.ts'
 import { assetUrl, getBase, getState, probe, sendAction, sendSettings, setBase } from './api.ts'
 
-type View = 'front' | 'side' | 'back' | 'sit' | 'stand' | 'bow' | 'belly'
+type View = 'front' | 'side' | 'back' | 'stand' | 'belly'
 type FxName =
   | 'hop'
   | 'wag'
@@ -24,9 +24,7 @@ const VIEW_FILE: Record<View, string> = {
   front: 'pet-front.webp',
   side: 'pet-side.webp',
   back: 'pet-back.webp',
-  sit: 'pet-sit.webp',
   stand: 'pet-stand.webp',
-  bow: 'pet-bow.webp',
   belly: 'pet-belly.webp',
 }
 

@@ -121,7 +121,7 @@ console.log('6. 静态素材')
 const manifest = await fetch(`${base}/anim/manifest.json`)
 assert.equal(manifest.status, 200)
 assert.equal(typeof (await manifest.json()), 'object')
-for (const name of ['front', 'side', 'back', 'sit', 'stand', 'bow', 'belly', 'spin', 'head', 'body', 'ear-l', 'ear-r']) {
+for (const name of ['front', 'side', 'back', 'stand', 'belly', 'head', 'body', 'ear-l', 'ear-r']) {
   const asset = await fetch(`${base}/assets/pet-${name}.webp`)
   assert.equal(asset.status, 200, `pet-${name}.webp 应该可访问`)
   assert.equal(asset.headers.get('content-type'), 'image/webp')
