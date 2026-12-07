@@ -1,8 +1,12 @@
 {
   "butterfly": { "file": "butterfly.webm", "loop": false },
+  "chase": { "file": "chase.webm", "loop": false },
+  "drink": { "file": "drink.webm", "loop": false },
+  "enter": { "file": "enter.webm", "loop": false },
   "jump": { "file": "jump.webm", "loop": false },
   "lie": { "file": "lie.webm", "loop": false },
   "roll": { "file": "roll.webm", "loop": false },
   "sigh": { "file": "sigh.webm", "loop": false },
+  "sleep": { "file": "sleep.webm", "loop": true },
   "spin": { "file": "spin.webm", "loop": false }
 }

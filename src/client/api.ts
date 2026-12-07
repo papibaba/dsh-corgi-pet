@@ -100,6 +100,59 @@ export async function sendSettings(patch: Partial<Settings>): Promise<Settings |
   }
 }
 
+export async function refreshBilling(): Promise<void> {
+  await request('/billing/refresh', { method: 'POST', body: '{}' })
+}
+
+export async function rescanToday(): Promise<void> {
+  await request('/billing/rescan', { method: 'POST', body: '{}' })
+}
+
+export async function addReminder(input: {
+  text: string
+  at: number
+  repeat?: string
+  weekdays?: number[]
+  intervalMinutes?: number
+}): Promise<boolean> {
+  const res = await request('/reminders', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+  if (!res?.ok) return false
+  try {
+    return Boolean(((await res.json()) as { ok?: boolean }).ok)
+  } catch {
+    return false
+  }
+}
+
+export async function updateReminder(id: string, patch: Record<string, unknown>): Promise<boolean> {
+  const res = await request('/reminders/update', {
+    method: 'POST',
+    body: JSON.stringify({ id, ...patch }),
+  })
+  if (!res?.ok) return false
+  try {
+    return Boolean(((await res.json()) as { ok?: boolean }).ok)
+  } catch {
+    return false
+  }
+}
+
+export async function deleteReminder(id: string): Promise<boolean> {
+  const res = await request('/reminders/delete', {
+    method: 'POST',
+    body: JSON.stringify({ id }),
+  })
+  if (!res?.ok) return false
+  try {
+    return Boolean(((await res.json()) as { ok?: boolean }).ok)
+  } catch {
+    return false
+  }
+}
+
 export function assetUrl(name: string): string {
   return `${base}/assets/${name}`
 }

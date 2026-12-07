@@ -7,20 +7,41 @@
  * 3. 在开关打开时，扫最近几轮对话里的中文时间表达，先问再建。
  */
 
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { emptyBalance, queryBalance } from './balance.ts'
 import { parseWhen } from './detector.ts'
+import {
+  emptySummary,
+  formatCny,
+  formatDuration,
+  formatTokens,
+  isPeakAt,
+  modelLabel,
+  peakMultiplierOf,
+  segmentOf,
+  summarize,
+} from './pricing.ts'
+import { scanToday, type ScannedToday } from './usage-scan.ts'
 import { drinkSuggestion, fetchWeather, weatherTips, type WeatherBrief } from './weather.ts'
 import type {
   AgentState,
+  BalanceInfo,
+  BillingSnapshot,
   BubbleAction,
   Candidate,
   PetBubble,
   PetSnapshot,
+  PriceRule,
   ReadingEntry,
   Reminder,
+  RepeatType,
   Settings,
+  TaskCard,
+  TaskStatus,
+  TokenUsage,
+  UsageSegment,
 } from './types.ts'
 
 const DEFAULT_PORT = Number(process.env.DSH_CORGI_PET_PORT || 43110)
@@ -36,6 +57,15 @@ const DEFAULT_SETTINGS: Settings = {
   actionIntervalMinutes: 5,
   quietUntil: 0,
   port: Number.isFinite(DEFAULT_PORT) && DEFAULT_PORT > 0 ? DEFAULT_PORT : 43110,
+  lowBalanceThreshold: 10,
+  balanceRefreshSeconds: 60,
+  balanceMode: 'auto',
+  dshHome: '',
+  scanMaxSessions: 200,
+  peakMultiplier: 2,
+  peakWindows: '9-12, 14-18',
+  apiKey: '',
+  voice: false,
 }
 
 const STATE_LABEL: Record<AgentState, string> = {
@@ -57,6 +87,11 @@ interface Persisted {
   reminders: Reminder[]
   /** 识别过的提醒指纹，只存哈希，不存原文；避免重启后重扫旧消息又建一遍。 */
   seen?: string[]
+  /** 余额快照与低余额提醒日期；不存 API Key 明文以外的任何凭据信息。 */
+  billing?: {
+    balance?: BalanceInfo
+    warnedDay?: string
+  }
 }
 
 function stamp(date: Date): string {
@@ -114,6 +149,66 @@ function shortAction(sentence: string): string {
   return clean.length > 26 ? `${clean.slice(0, 26)}…` : clean
 }
 
+/** 从消息 content 里抽纯文本。 */
+function textOf(content: unknown): string {
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((block): block is { type: string; text: string } => {
+      return Boolean(block && typeof block === 'object' && (block as { type?: unknown }).type === 'text')
+    })
+    .filter((block) => typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n')
+    .trim()
+}
+
+function dayStartOf(now: number): number {
+  const date = new Date(now)
+  date.setHours(0, 0, 0, 0)
+  return date.getTime()
+}
+
+function normalizePriceRule(raw: unknown): Partial<PriceRule> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const record = raw as Record<string, unknown>
+  const out: Partial<PriceRule> = {}
+  for (const key of [
+    'inputCnyPerMillion',
+    'cacheReadCnyPerMillion',
+    'cacheWriteCnyPerMillion',
+    'outputCnyPerMillion',
+  ] as const) {
+    const value = Number(record[key])
+    if (Number.isFinite(value) && value >= 0) out[key] = value
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
+/** 重复提醒的下一次触发时间；once 返回 null。 */
+function nextReminderAt(reminder: Reminder, from: number): number | null {
+  if (reminder.repeat === 'once') return null
+  if (reminder.repeat === 'interval') {
+    const minutes = Math.max(1, Math.round(reminder.intervalMinutes || 60))
+    return from + minutes * 60_000
+  }
+  const base = new Date(reminder.at)
+  const hour = base.getHours()
+  const minute = base.getMinutes()
+  for (let offset = 1; offset <= 14; offset += 1) {
+    const candidate = new Date(from)
+    candidate.setDate(candidate.getDate() + offset)
+    candidate.setHours(hour, minute, 0, 0)
+    const weekday = candidate.getDay()
+    if (reminder.repeat === 'daily') return candidate.getTime()
+    if (reminder.repeat === 'weekdays' && weekday >= 1 && weekday <= 5) return candidate.getTime()
+    if (reminder.repeat === 'weekly') {
+      const weekdays = reminder.weekdays?.length ? reminder.weekdays : [base.getDay()]
+      if (weekdays.includes(weekday)) return candidate.getTime()
+    }
+  }
+  return from + 24 * 60 * 60_000
+}
+
 export class PetEngine {
   private readonly file: string
   private settings: Settings
@@ -143,6 +238,37 @@ export class PetEngine {
   private holdsLock = false
   private passive = false
 
+  /** 任务与用量 */
+  private sessionId = ''
+  private currentModel = ''
+  private sessionModels = new Map<string, string>()
+  private currentTask: TaskCard | null = null
+  private tasks = new Map<string, TaskCard>()
+  private stepStartedAt = new Map<string, number>()
+  private sessionSegments: UsageSegment[] = []
+  private liveSessions = new Map<string, UsageSegment[]>()
+  private todayScanned: ScannedToday | null = null
+  private todayLoading = false
+  private lastScanAt = 0
+  private todayDayStart = dayStartOf(Date.now())
+
+  /** 余额 */
+  private ctxRef: unknown = null
+  private balance: BalanceInfo = emptyBalance()
+  private balanceLoading = false
+  private lastBalanceAt = 0
+  private warnedDay = ''
+  private balanceTimer: NodeJS.Timeout | null = null
+  private scanTimer: NodeJS.Timeout | null = null
+
+  /** 任务完成/余额提醒遇到其它气泡时排队。 */
+  private noticeQueue: Array<{
+    kind: PetBubble['kind']
+    text: string
+    actions: BubbleAction[]
+    extra?: Partial<PetBubble>
+  }> = []
+
   constructor() {
     const home = process.env.DSH_HOME || join(homedir(), '.dsh')
     this.file = join(home, 'corgi-pet', 'state.json')
@@ -151,16 +277,86 @@ export class PetEngine {
     this.settings = loaded.settings
     this.reminders = loaded.reminders
     this.seen = new Set(loaded.seen || [])
+    if (loaded.billing?.balance) this.balance = loaded.billing.balance
+    if (loaded.billing?.warnedDay) this.warnedDay = loaded.billing.warnedDay
+  }
+
+  private normalizeSettings(raw: Partial<Settings> | undefined): Settings {
+    const next: Settings = { ...DEFAULT_SETTINGS, ...(raw || {}) }
+    next.lowBalanceThreshold = Math.min(
+      1_000_000,
+      Math.max(0, Math.round(Number(next.lowBalanceThreshold) || 0)),
+    )
+    next.balanceRefreshSeconds = Math.min(
+      3600,
+      Math.max(15, Math.round(Number(next.balanceRefreshSeconds) || 60)),
+    )
+    next.balanceMode = next.balanceMode === 'manual' ? 'manual' : 'auto'
+    next.dshHome = typeof next.dshHome === 'string' ? next.dshHome.trim().slice(0, 500) : ''
+    next.scanMaxSessions = Math.min(
+      500,
+      Math.max(20, Math.round(Number(next.scanMaxSessions) || 200)),
+    )
+    next.peakMultiplier = Math.min(10, Math.max(1, Number(next.peakMultiplier) || 2))
+    next.peakWindows =
+      typeof next.peakWindows === 'string' && next.peakWindows.trim() !== ''
+        ? next.peakWindows.slice(0, 80)
+        : DEFAULT_SETTINGS.peakWindows
+    next.apiKey = typeof next.apiKey === 'string' ? next.apiKey : ''
+    next.priceFlash = normalizePriceRule(next.priceFlash)
+    next.pricePro = normalizePriceRule(next.pricePro)
+    // 环境变量显式指定的端口优先于上次落盘的值，方便一台机器跑多个 dsh。
+    const envPort = Number(process.env.DSH_CORGI_PET_PORT)
+    if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) next.port = envPort
+    return next
+  }
+
+  private normalizeReminder(raw: unknown): Reminder | null {
+    if (!raw || typeof raw !== 'object') return null
+    const item = raw as Partial<Reminder>
+    if (typeof item.id !== 'string' || typeof item.text !== 'string') return null
+    const at = Number(item.at)
+    if (!Number.isFinite(at)) return null
+    const repeat: RepeatType =
+      item.repeat === 'daily' || item.repeat === 'weekly' || item.repeat === 'weekdays' || item.repeat === 'interval'
+        ? item.repeat
+        : 'once'
+    const status =
+      item.status === 'done' || item.status === 'dismissed' || item.status === 'pending' ? item.status : 'pending'
+    return {
+      id: item.id,
+      text: item.text,
+      at,
+      source: item.source === 'detected' ? 'detected' : 'manual',
+      status,
+      repeat,
+      weekdays: Array.isArray(item.weekdays)
+        ? item.weekdays.filter((day) => Number.isInteger(day) && day >= 0 && day <= 6)
+        : undefined,
+      intervalMinutes:
+        Number.isFinite(Number(item.intervalMinutes)) && Number(item.intervalMinutes) > 0
+          ? Math.round(Number(item.intervalMinutes))
+          : undefined,
+      enabled: typeof item.enabled === 'boolean' ? item.enabled : status === 'pending',
+      evidence: typeof item.evidence === 'string' ? item.evidence : undefined,
+      fingerprint: typeof item.fingerprint === 'string' ? item.fingerprint : undefined,
+      firedAt: Number.isFinite(Number(item.firedAt)) ? Number(item.firedAt) : undefined,
+      createdAt: Number.isFinite(Number(item.createdAt)) ? Number(item.createdAt) : Date.now(),
+    }
   }
 
   private load(): Persisted {
     try {
       if (!existsSync(this.file)) return { settings: { ...DEFAULT_SETTINGS }, reminders: [] }
       const parsed = JSON.parse(readFileSync(this.file, 'utf8')) as Partial<Persisted>
+      const reminders = Array.isArray(parsed.reminders)
+        ? parsed.reminders.map((item) => this.normalizeReminder(item)).filter((item): item is Reminder => Boolean(item))
+        : []
       return {
-        settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
-        reminders: Array.isArray(parsed.reminders) ? parsed.reminders : [],
+        settings: this.normalizeSettings(parsed.settings),
+        reminders,
         seen: Array.isArray(parsed.seen) ? parsed.seen.filter((item) => typeof item === 'string') : [],
+        billing: parsed.billing && typeof parsed.billing === 'object' ? parsed.billing : undefined,
       }
     } catch {
       return { settings: { ...DEFAULT_SETTINGS }, reminders: [] }
@@ -176,8 +372,14 @@ export class PetEngine {
         settings: this.settings,
         reminders: this.reminders,
         seen: [...this.seen].slice(-SEEN_LIMIT),
+        billing: { balance: this.balance, warnedDay: this.warnedDay },
       }
       writeFileSync(this.file, JSON.stringify(data, null, 2), 'utf8')
+      try {
+        chmodSync(this.file, 0o600)
+      } catch {
+        // 某些文件系统不支持 chmod；不影响功能。
+      }
     } catch {
       // 落盘失败不影响主流程；桌宠是尽力而为的本地能力。
     }
@@ -197,6 +399,8 @@ export class PetEngine {
     this.settings = loaded.settings
     this.reminders = loaded.reminders
     this.seen = new Set(loaded.seen || [])
+    if (loaded.billing?.balance) this.balance = loaded.billing.balance
+    if (loaded.billing?.warnedDay) this.warnedDay = loaded.billing.warnedDay
     this.active = null
     this.touch()
   }
@@ -212,6 +416,7 @@ export class PetEngine {
 
   /** 订阅宿主会话事件。 */
   attach(ctx: unknown): void {
+    this.ctxRef = ctx
     const anyCtx = ctx as {
       on?: (name: string, listener: (...args: any[]) => void) => (() => void) | void
     }
@@ -225,8 +430,12 @@ export class PetEngine {
     })
     if (typeof off === 'function') this.sessionOff = off
     this.tickTimer = setInterval(() => this.tick(), 10_000)
+    this.balanceTimer = setInterval(() => void this.refreshBalance(false), 15_000)
+    this.scanTimer = setInterval(() => void this.scanTodayUsage(false), 15_000)
     void this.refreshWeather()
     this.weatherTimer = setInterval(() => void this.refreshWeather(), 30 * 60_000)
+    void this.refreshBalance(true)
+    void this.scanTodayUsage(true)
     this.tick()
   }
 
@@ -234,9 +443,13 @@ export class PetEngine {
     if (this.doneTimer) clearTimeout(this.doneTimer)
     if (this.tickTimer) clearInterval(this.tickTimer)
     if (this.weatherTimer) clearInterval(this.weatherTimer)
+    if (this.balanceTimer) clearInterval(this.balanceTimer)
+    if (this.scanTimer) clearInterval(this.scanTimer)
     this.doneTimer = null
     this.tickTimer = null
     this.weatherTimer = null
+    this.balanceTimer = null
+    this.scanTimer = null
     this.sessionOff?.()
     this.sessionOff = null
     this.releaseLock()
@@ -315,15 +528,427 @@ export class PetEngine {
     this.flushBrief()
   }
 
+  private sessionIdOf(session: any): string {
+    const header = session?.header
+    const id = header?.id ?? session?.id ?? session?.sessionId
+    return typeof id === 'string' ? id : ''
+  }
+
+  private createTask(id: string, sessionId: string, turn: number | undefined, startedAt: number): TaskCard {
+    const task: TaskCard = {
+      id,
+      sessionId,
+      turn,
+      title: '',
+      status: 'running',
+      startedAt,
+      durationMs: 0,
+      toolCalls: 0,
+      usage: emptySummary(),
+      segments: [],
+    }
+    this.tasks.set(id, task)
+    // 任务只在内存里保留最近 50 个，绝不落盘对话内容。
+    while (this.tasks.size > 50) {
+      let removed = false
+      for (const key of this.tasks.keys()) {
+        if (key === this.currentTask?.id) continue
+        this.tasks.delete(key)
+        removed = true
+        break
+      }
+      if (!removed) break
+    }
+    return task
+  }
+
+  private ensureTask(sessionId: string, event: any, time: number): TaskCard {
+    if (
+      this.currentTask &&
+      (!sessionId || !this.currentTask.sessionId || this.currentTask.sessionId === sessionId)
+    ) {
+      return this.currentTask
+    }
+    const turn = Number(event.data?.turn)
+    const key = `${sessionId || 'session'}:auto:${Number.isFinite(turn) ? turn : event.seq ?? time}`
+    const task = this.tasks.get(key) ?? this.createTask(key, sessionId, Number.isFinite(turn) ? turn : undefined, time)
+    this.currentTask = task
+    return task
+  }
+
+  private startTask(sessionId: string, event: any, time: number): void {
+    const turn = Number(event.data?.turn)
+    const id = `${sessionId || 'session'}:turn:${Number.isFinite(turn) ? turn : time}`
+    if (this.currentTask && this.currentTask.id !== id && this.currentTask.status === 'running') {
+      const previous = this.currentTask
+      previous.status = 'aborted'
+      previous.endedAt = time
+      previous.durationMs = Math.max(0, time - previous.startedAt)
+      previous.usage = summarize(previous.segments, this.settings)
+    }
+    let task = this.tasks.get(id)
+    if (!task) {
+      task = this.createTask(id, sessionId, Number.isFinite(turn) ? turn : undefined, time)
+    } else {
+      task.status = 'running'
+      task.startedAt = time
+      task.endedAt = undefined
+      task.durationMs = 0
+    }
+    this.currentTask = task
+  }
+
+  private addUsage(usage: TokenUsage, event: any, time: number, sessionId: string): void {
+    const turn = Number(event.data?.turn)
+    const step = Number(event.data?.step)
+    const stepKey = Number.isFinite(turn) && Number.isFinite(step) ? `${turn}/${step}` : ''
+    const at = (stepKey && this.stepStartedAt.get(stepKey)) || time
+    const model = this.sessionModels.get(sessionId) || this.currentModel
+    const segment = segmentOf(usage, model, at, this.settings)
+    if (segment.at <= 0) return
+
+    if (this.currentTask) {
+      this.currentTask.segments.push(segment)
+      this.currentTask.usage = summarize(this.currentTask.segments, this.settings)
+    }
+
+    if (sessionId) {
+      let list = this.liveSessions.get(sessionId)
+      if (!list) {
+        list = []
+        this.liveSessions.set(sessionId, list)
+      }
+      list.push(segment)
+      if (this.sessionId === sessionId) this.sessionSegments = list
+      while (this.liveSessions.size > 20) {
+        const first = this.liveSessions.keys().next().value
+        if (!first || first === sessionId) break
+        this.liveSessions.delete(first)
+      }
+    } else {
+      this.sessionSegments.push(segment)
+    }
+    this.touch()
+  }
+
+  private taskMeta(task: TaskCard): string {
+    const parts = [
+      `用时 ${formatDuration(task.durationMs)}`,
+      `${formatTokens(task.usage.totalTokens)} tokens`,
+      formatCny(task.usage.costCny),
+    ]
+    if (task.toolCalls > 0) parts.push(`${task.toolCalls} 次工具`)
+    return parts.join(' · ')
+  }
+
+  private taskCopyText(task: TaskCard): string {
+    const statusLabel =
+      task.status === 'done'
+        ? '已完成'
+        : task.status === 'error'
+          ? '失败'
+          : task.status === 'blocked'
+            ? '等你确认'
+            : '已中止'
+    const usage = task.usage
+    return [
+      `【DeepSeek Harness】${task.title || '当前任务'}`,
+      `状态：${statusLabel}`,
+      `用时：${formatDuration(task.durationMs)}`,
+      `Token：${usage.totalTokens}（输入 ${usage.inputTokens} / 缓存读 ${usage.cacheReadTokens} / 缓存写 ${usage.cacheWriteTokens} / 输出 ${usage.outputTokens}）`,
+      `费用：${formatCny(usage.costCny)}（估算）`,
+      task.summary ? `结果：${task.summary}` : '',
+      task.error ? `错误：${task.error}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+  }
+
+  private finishTask(session: any, event: any, time: number, sessionId: string): void {
+    const kind = event.data?.reason?.kind
+    const status: TaskStatus =
+      kind === 'completed' || kind === 'max-tokens'
+        ? 'done'
+        : kind === 'error'
+          ? 'error'
+          : kind === 'blocked'
+            ? 'blocked'
+            : 'aborted'
+    const task = this.currentTask
+
+    // 其它会话的 turn/end 不能拿来结束当前会话的任务卡片。
+    if (task && sessionId && task.sessionId && task.sessionId !== sessionId) {
+      if (status === 'done') this.setAgent('done')
+      else if (status === 'error') this.setAgent('error')
+      else if (status === 'blocked') this.setAgent('waiting')
+      else this.setAgent('idle')
+      return
+    }
+
+    if (!task) {
+      if (status === 'done') {
+        this.setAgent('done')
+        this.scan(session, event)
+        this.doneTimer = setTimeout(() => {
+          if (this.agent === 'done') this.setAgent('idle')
+        }, 8_000)
+      } else if (status === 'error') {
+        this.setAgent('error')
+        this.pushBubble('error', '这一下卡住了。要不要换个法子再来一次？', [
+          { id: 'retry', label: '重试', primary: true },
+          { id: 'later', label: '先放放' },
+        ])
+      } else if (status === 'blocked') {
+        this.setAgent('waiting')
+      } else {
+        this.setAgent('idle')
+      }
+      return
+    }
+
+    task.status = status
+    task.endedAt = time
+    task.durationMs = Math.max(0, time - task.startedAt)
+    task.usage = summarize(task.segments, this.settings)
+    if (status === 'error') {
+      const error = event.data?.reason?.error
+      task.error =
+        (typeof error?.message === 'string' && error.message) ||
+        (typeof error?.reason === 'string' && error.reason) ||
+        '这一下卡住了'
+    }
+    this.currentTask = null
+
+    if (status === 'done') {
+      this.setAgent('done')
+      this.scan(session, event)
+      this.doneTimer = setTimeout(() => {
+        if (this.agent === 'done') this.setAgent('idle')
+      }, 8_000)
+    } else if (status === 'error') {
+      this.setAgent('error')
+    } else if (status === 'blocked') {
+      this.setAgent('waiting')
+    } else {
+      this.setAgent('idle')
+    }
+
+    if (status === 'aborted') return
+
+    const title = task.title || '当前任务'
+    const text =
+      status === 'done'
+        ? `「${title}」完成了。`
+        : status === 'error'
+          ? `「${title}」失败了。`
+          : `「${title}」要你看一眼。`
+    const actions: BubbleAction[] = []
+    if (status === 'done') actions.push({ id: 'copy', label: '复制摘要' })
+    if (status === 'error') actions.push({ id: 'copy-error', label: '复制错误' })
+    actions.push({ id: 'dismiss', label: '知道啦', primary: true })
+    const bubbleKind: PetBubble['kind'] = status === 'error' ? 'error' : status === 'blocked' ? 'confirm' : 'task'
+    const extra = {
+      meta: this.taskMeta(task),
+      copyText: this.taskCopyText(task),
+      taskId: task.id,
+    }
+
+    if (this.active && this.active.taskId !== task.id) {
+      this.enqueue({ kind: bubbleKind, text, actions, extra })
+    } else {
+      this.pushBubble(bubbleKind, text, actions, extra)
+    }
+  }
+
+  private enqueue(entry: {
+    kind: PetBubble['kind']
+    text: string
+    actions: BubbleAction[]
+    extra?: Partial<PetBubble>
+  }): void {
+    this.noticeQueue.push(entry)
+    if (this.noticeQueue.length > 10) this.noticeQueue.shift()
+  }
+
+  private flushQueue(): boolean {
+    if (this.active || !this.noticeQueue.length || this.quiet()) return false
+    const next = this.noticeQueue.shift()
+    if (!next) return false
+    this.pushBubble(next.kind, next.text, next.actions, next.extra)
+    return true
+  }
+
+  private isLowBalance(): boolean {
+    const total = Number(this.balance.total)
+    return this.balance.available && Number.isFinite(total) && total < this.settings.lowBalanceThreshold
+  }
+
+  private async refreshBalance(force: boolean): Promise<void> {
+    if (this.passive || this.balanceLoading) return
+    const now = Date.now()
+    const interval = Math.max(15, this.settings.balanceRefreshSeconds) * 1000
+    if (!force && now - this.lastBalanceAt < interval) return
+    this.balanceLoading = true
+    this.touch()
+    try {
+      const result = await queryBalance(
+        this.ctxRef as { get?: (name: string) => unknown },
+        this.settings.apiKey,
+        this.settings.balanceMode,
+      )
+      this.lastBalanceAt = Date.now()
+      if (result.balance.available || result.balance.source !== 'none') {
+        this.balance = result.balance
+      } else if (!this.balance.available || this.settings.balanceMode === 'manual') {
+        this.balance = result.balance
+      } else {
+        // 自动模式之前拿到过余额，这次失败就保留旧值，只补一条错误说明。
+        this.balance = { ...this.balance, error: result.error }
+      }
+      this.save()
+      this.maybeWarnLowBalance()
+    } finally {
+      this.balanceLoading = false
+      this.touch()
+    }
+  }
+
+  private maybeWarnLowBalance(): void {
+    if (!this.isLowBalance()) return
+    const today = dayKey(new Date())
+    if (this.warnedDay === today) return
+    this.warnedDay = today
+    this.save()
+    const text = `主人，DeepSeek 余额只剩 ¥${this.balance.total} 了，记得充一下。`
+    const actions: BubbleAction[] = [{ id: 'dismiss', label: '知道啦', primary: true }]
+    if (this.active) this.enqueue({ kind: 'info', text, actions })
+    else this.pushBubble('info', text, actions)
+  }
+
+  private async scanTodayUsage(force: boolean): Promise<void> {
+    if (this.passive || this.todayLoading) return
+    if (!force && Date.now() - this.lastScanAt < 60_000) return
+    this.todayLoading = true
+    this.touch()
+    try {
+      const home =
+        this.settings.dshHome.trim() || process.env.DSH_HOME || join(homedir(), '.dsh')
+      const result = await scanToday({
+        dshHome: home,
+        settings: this.settings,
+        excludeSessionIds: [...this.liveSessions.keys()],
+        now: Date.now(),
+        maxSessions: this.settings.scanMaxSessions,
+      })
+      if (!this.passive) {
+        this.todayScanned = result
+        this.lastScanAt = Date.now()
+      }
+    } catch {
+      // 扫描失败只影响「今日」数字，不影响余额和当前会话。
+    } finally {
+      this.todayLoading = false
+      this.touch()
+    }
+  }
+
+  private billingSnapshot(): BillingSnapshot {
+    const settings = this.settings
+    const dayStart = dayStartOf(Date.now())
+    const live: UsageSegment[] = []
+    if (this.liveSessions.size > 0) {
+      for (const list of this.liveSessions.values()) {
+        for (const segment of list) {
+          if (segment.at >= dayStart) live.push(segment)
+        }
+      }
+    } else {
+      for (const segment of this.sessionSegments) {
+        if (segment.at >= dayStart) live.push(segment)
+      }
+    }
+    const today = summarize([...(this.todayScanned?.segments ?? []), ...live], settings)
+    const session = summarize(this.sessionSegments, settings)
+    let liveSessions = 0
+    for (const list of this.liveSessions.values()) {
+      if (list.some((segment) => segment.at >= dayStart)) liveSessions += 1
+    }
+    return {
+      balance: this.balance,
+      balanceLoading: this.balanceLoading,
+      today: {
+        ...today,
+        sessions: (this.todayScanned?.sessions ?? 0) + liveSessions,
+        partial: this.todayScanned?.partial ?? false,
+        loading: this.todayLoading,
+        scannedAt: this.todayScanned?.scannedAt ?? 0,
+      },
+      session: {
+        ...session,
+        model: modelLabel(this.sessionModels.get(this.sessionId) || this.currentModel),
+      },
+      priceMode: isPeakAt(Date.now(), settings) && peakMultiplierOf(settings) > 1 ? 'peak' : 'offpeak',
+      lowBalance: this.isLowBalance(),
+      threshold: settings.lowBalanceThreshold,
+    }
+  }
+
   private onSessionEvent(session: any, event: any): void {
     if (!event || !event.type) return
     const now = Date.now()
+    const time = Number(event.time) || now
+    const sessionId = this.sessionIdOf(session)
+    if (sessionId && sessionId !== this.sessionId) {
+      this.sessionId = sessionId
+      this.sessionSegments = this.liveSessions.get(sessionId) ?? []
+    }
+
     switch (event.type) {
       case 'turn/start':
+        this.startTask(sessionId, event, time)
         this.setAgent('thinking')
         break
+      case 'request/header': {
+        const model = event.data?.header?.config?.model
+        if (typeof model === 'string' && model !== '') {
+          this.currentModel = model
+          if (sessionId) this.sessionModels.set(sessionId, model)
+        }
+        break
+      }
+      case 'request/context': {
+        const model = event.data?.model
+        if (typeof model === 'string' && model !== '') {
+          this.currentModel = model
+          if (sessionId) this.sessionModels.set(sessionId, model)
+        }
+        break
+      }
+      case 'step/start': {
+        const turn = Number(event.data?.turn)
+        const step = Number(event.data?.step)
+        if (Number.isFinite(turn) && Number.isFinite(step)) {
+          this.stepStartedAt.set(`${turn}/${step}`, time)
+        }
+        this.ensureTask(sessionId, event, time)
+        this.setAgent('thinking')
+        break
+      }
+      case 'assistant/message': {
+        this.ensureTask(sessionId, event, time)
+        const text = textOf(event.data?.message?.content)
+        if (text && this.currentTask) this.currentTask.summary = text.slice(0, 240)
+        if (event.data?.usage) {
+          this.addUsage(event.data.usage as TokenUsage, event, time, sessionId)
+        }
+        break
+      }
       case 'tool/call':
         this.toolName = typeof event.data?.name === 'string' ? event.data.name : undefined
+        if (this.currentTask && (!sessionId || this.currentTask.sessionId === sessionId)) {
+          this.currentTask.toolCalls += 1
+          this.currentTask.tool = this.toolName
+        }
         this.setAgent('tool')
         break
       case 'tool/result':
@@ -332,29 +957,17 @@ export class PetEngine {
       case 'user/message':
         this.lastActivity = now
         this.sitNextAt = now + this.settings.sitIntervalMinutes * 60_000
-        break
-      case 'turn/end': {
-        const kind = event.data?.reason?.kind
-        if (this.doneTimer) clearTimeout(this.doneTimer)
-        if (kind === 'completed') {
-          this.setAgent('done')
-          this.scan(session, event)
-          this.doneTimer = setTimeout(() => {
-            if (this.agent === 'done') this.setAgent('idle')
-          }, 8_000)
-        } else if (kind === 'error') {
-          this.setAgent('error')
-          this.pushBubble('error', '这一下卡住了。要不要换个法子再来一次？', [
-            { id: 'retry', label: '重试', primary: true },
-            { id: 'later', label: '先放放' },
-          ])
-        } else if (kind === 'blocked') {
-          this.setAgent('waiting')
-        } else {
-          this.setAgent('idle')
+        if (event.data?.source?.kind === 'user') {
+          this.ensureTask(sessionId, event, time)
+          if (this.currentTask && !this.currentTask.title) {
+            const text = textOf(event.data?.content)
+            this.currentTask.title = text ? text.replace(/\s+/g, ' ').slice(0, 24) : '当前任务'
+          }
         }
         break
-      }
+      case 'turn/end':
+        this.finishTask(session, event, time, sessionId)
+        break
       default:
         break
     }
@@ -473,7 +1086,12 @@ export class PetEngine {
     extra?: Partial<PetBubble>,
   ): void {
     // 同一条内容紧接着又推一次时，只续时间，不生成新气泡。
-    if (this.active && this.active.kind === kind && this.active.text === text) {
+    if (
+      this.active &&
+      this.active.kind === kind &&
+      this.active.text === text &&
+      this.active.taskId === extra?.taskId
+    ) {
       this.active.createdAt = Date.now()
       this.touch()
       return
@@ -566,6 +1184,10 @@ export class PetEngine {
     source: Reminder['source']
     evidence?: string
     fingerprint?: string
+    repeat?: RepeatType
+    weekdays?: number[]
+    intervalMinutes?: number
+    enabled?: boolean
   }): Reminder {
     const reminder: Reminder = {
       id: this.nextId('m'),
@@ -573,6 +1195,10 @@ export class PetEngine {
       at: input.at,
       source: input.source,
       status: 'pending',
+      repeat: input.repeat ?? 'once',
+      weekdays: input.weekdays,
+      intervalMinutes: input.intervalMinutes,
+      enabled: input.enabled ?? true,
       evidence: input.evidence,
       fingerprint: input.fingerprint,
       createdAt: Date.now(),
@@ -599,6 +1225,16 @@ export class PetEngine {
       this.touch()
       return
     }
+    if (action === 'refresh-billing') {
+      void this.refreshBalance(true)
+      return
+    }
+    if (action === 'rescan-today') {
+      void this.scanTodayUsage(true)
+      return
+    }
+    // 复制由浏览器半边直接写剪贴板，不关闭气泡。
+    if (action === 'copy' || action === 'copy-error') return
 
     // value 为 'auto' 表示重新进入界面自动播报，其余是用户点「简报」。
     if (action === 'brief') {
@@ -687,7 +1323,17 @@ export class PetEngine {
         break
       case 'done': {
         const reminder = this.reminders.find((item) => item.id === bubble.reminderId)
-        if (reminder) reminder.status = 'done'
+        if (reminder) {
+          const next = nextReminderAt(reminder, Date.now())
+          if (next !== null) {
+            reminder.at = next
+            reminder.firedAt = undefined
+            reminder.status = 'pending'
+            reminder.enabled = true
+          } else {
+            reminder.status = 'done'
+          }
+        }
         this.save()
         this.pushBubble('info', '好，这条划掉了。', [])
         break
@@ -698,19 +1344,25 @@ export class PetEngine {
           reminder.at = Date.now() + 5 * 60_000
           reminder.firedAt = undefined
           reminder.status = 'pending'
+          reminder.enabled = true
         }
         this.save()
+        this.pushBubble('info', '好，5 分钟后再提。', [])
         break
       }
       case 'dismiss': {
         const reminder = this.reminders.find((item) => item.id === bubble.reminderId)
-        if (reminder) reminder.status = 'dismissed'
+        if (reminder) {
+          reminder.status = 'dismissed'
+          reminder.enabled = false
+        }
         this.save()
         break
       }
       default:
         break
     }
+    this.flushQueue()
   }
 
   /** 定时器：到点提醒 + 喝水 / 久坐节律。 */
@@ -723,17 +1375,31 @@ export class PetEngine {
     if (this.quiet()) return
     const now = Date.now()
 
-    // 无选项的气泡 5 分钟后自行收起。
+    // 跨天：清掉今日扫描结果和喝水节律，重新扫一遍。
+    const dayStart = dayStartOf(now)
+    if (dayStart !== this.todayDayStart) {
+      this.todayDayStart = dayStart
+      this.todayScanned = null
+      this.lastScanAt = 0
+      this.firedWater.clear()
+      void this.scanTodayUsage(true)
+    }
+
+    // 无选项的气泡 5 分钟后自行收起；任务卡片停留久一点，好让主人看清费用。
     if (this.active && (this.active.kind === 'info' || this.active.kind === 'done') && now - this.active.createdAt > 5000) {
+      this.active = null
+      this.touch()
+    } else if (this.active?.kind === 'task' && now - this.active.createdAt > 60_000) {
       this.active = null
       this.touch()
     }
 
     for (const reminder of this.reminders) {
-      if (reminder.status !== 'pending' || reminder.firedAt) continue
+      if (!reminder.enabled || reminder.status !== 'pending' || reminder.firedAt) continue
       if (reminder.at > now) continue
       if (now - reminder.at > 15 * 60_000) {
-        reminder.at = now + 5 * 60_000
+        const next = nextReminderAt(reminder, now)
+        reminder.at = next ?? now + 5 * 60_000
         this.save()
         continue
       }
@@ -746,6 +1412,9 @@ export class PetEngine {
       ], { reminderId: reminder.id })
       return
     }
+
+    // 任务完成 / 低余额提醒排在用户提醒之后。
+    if (this.flushQueue()) return
 
     // 排队中的简报排在用户提醒之后、喝水/久坐之前播。
     if (this.flushBrief()) return
@@ -824,13 +1493,143 @@ export class PetEngine {
     if (typeof patch.actionIntervalMinutes === 'number') {
       next.actionIntervalMinutes = Math.min(120, Math.max(1, Math.round(patch.actionIntervalMinutes)))
     }
+    if (typeof patch.lowBalanceThreshold === 'number') {
+      next.lowBalanceThreshold = Math.min(1_000_000, Math.max(0, Math.round(patch.lowBalanceThreshold)))
+    }
+    if (typeof patch.balanceRefreshSeconds === 'number') {
+      next.balanceRefreshSeconds = Math.min(3600, Math.max(15, Math.round(patch.balanceRefreshSeconds)))
+    }
+    if (patch.balanceMode === 'auto' || patch.balanceMode === 'manual') {
+      next.balanceMode = patch.balanceMode
+    }
+    if (typeof patch.dshHome === 'string') {
+      next.dshHome = patch.dshHome.trim().slice(0, 500)
+    }
+    if (typeof patch.scanMaxSessions === 'number') {
+      next.scanMaxSessions = Math.min(500, Math.max(20, Math.round(patch.scanMaxSessions)))
+    }
+    if (typeof patch.peakMultiplier === 'number') {
+      next.peakMultiplier = Math.min(10, Math.max(1, patch.peakMultiplier))
+    }
+    if (typeof patch.peakWindows === 'string') {
+      next.peakWindows = patch.peakWindows.slice(0, 80)
+    }
+    if (patch.priceFlash !== undefined) next.priceFlash = normalizePriceRule(patch.priceFlash)
+    if (patch.pricePro !== undefined) next.pricePro = normalizePriceRule(patch.pricePro)
+    if (typeof patch.voice === 'boolean') next.voice = patch.voice
+    if (typeof patch.apiKey === 'string') {
+      if (patch.apiKey === '__clear__') next.apiKey = ''
+      else if (patch.apiKey.trim() !== '') next.apiKey = patch.apiKey.trim()
+    }
+    const windowsChanged = next.peakWindows !== this.settings.peakWindows
+    const keyChanged = next.apiKey !== this.settings.apiKey
+    const modeChanged = next.balanceMode !== this.settings.balanceMode
+    const homeChanged =
+      next.dshHome !== this.settings.dshHome || next.scanMaxSessions !== this.settings.scanMaxSessions
     this.settings = next
+    if (modeChanged) {
+      this.balance = emptyBalance(
+        next.balanceMode === 'manual' ? '手动模式未填写 DeepSeek API Key' : '正在自动获取余额…',
+      )
+    }
     this.save()
     this.touch()
+    if (keyChanged || modeChanged) void this.refreshBalance(true)
+    if (windowsChanged || homeChanged) void this.scanTodayUsage(true)
+  }
+
+  /** 新建一条手动提醒；也供提醒计划 UI 使用。 */
+  addReminder(input: {
+    text: string
+    at: number
+    repeat?: RepeatType
+    weekdays?: number[]
+    intervalMinutes?: number
+  }): Reminder | null {
+    const text = typeof input.text === 'string' ? input.text.trim().slice(0, 80) : ''
+    const at = Number(input.at)
+    if (!text || !Number.isFinite(at)) return null
+    return this.createReminder({
+      text,
+      at,
+      source: 'manual',
+      repeat: input.repeat ?? 'once',
+      weekdays: Array.isArray(input.weekdays)
+        ? input.weekdays.filter((day) => Number.isInteger(day) && day >= 0 && day <= 6)
+        : undefined,
+      intervalMinutes:
+        Number.isFinite(Number(input.intervalMinutes)) && Number(input.intervalMinutes) > 0
+          ? Math.round(Number(input.intervalMinutes))
+          : undefined,
+    })
+  }
+
+  /** 修改提醒的文字、时间、重复规则或启停。 */
+  updateReminder(id: string, patch: Partial<Reminder>): Reminder | null {
+    const reminder = this.reminders.find((item) => item.id === id)
+    if (!reminder) return null
+    if (typeof patch.text === 'string' && patch.text.trim() !== '') reminder.text = patch.text.trim().slice(0, 80)
+    if (Number.isFinite(Number(patch.at))) {
+      reminder.at = Number(patch.at)
+      reminder.firedAt = undefined
+      reminder.status = 'pending'
+    }
+    if (
+      patch.repeat === 'once' ||
+      patch.repeat === 'daily' ||
+      patch.repeat === 'weekly' ||
+      patch.repeat === 'weekdays' ||
+      patch.repeat === 'interval'
+    ) {
+      reminder.repeat = patch.repeat
+    }
+    if (Array.isArray(patch.weekdays)) {
+      reminder.weekdays = patch.weekdays.filter((day) => Number.isInteger(day) && day >= 0 && day <= 6)
+    }
+    if (Number.isFinite(Number(patch.intervalMinutes)) && Number(patch.intervalMinutes) > 0) {
+      reminder.intervalMinutes = Math.round(Number(patch.intervalMinutes))
+    }
+    if (typeof patch.enabled === 'boolean') {
+      reminder.enabled = patch.enabled
+      if (patch.enabled && reminder.status !== 'pending') {
+        reminder.status = 'pending'
+        reminder.firedAt = undefined
+      }
+    }
+    this.save()
+    this.touch()
+    return reminder
+  }
+
+  removeReminder(id: string): boolean {
+    const index = this.reminders.findIndex((item) => item.id === id)
+    if (index < 0) return false
+    this.reminders.splice(index, 1)
+    this.save()
+    this.touch()
+    return true
   }
 
   getPort(): number {
     return this.settings.port
+  }
+
+  /** 本地桥实际监听端口；首选端口被占自动回退后同步到快照，客户端可直接探测到。 */
+  setPort(port: number): void {
+    if (!Number.isInteger(port) || port <= 0 || port > 65535 || port === this.settings.port) return
+    this.settings.port = port
+    this.save()
+    this.touch()
+  }
+
+  /** 浏览器半边的手动刷新入口。 */
+  refreshBillingNow(): void {
+    void this.refreshBalance(true)
+  }
+
+  /** 手动重扫今日跨会话用量。 */
+  rescanTodayNow(): void {
+    void this.scanTodayUsage(true)
   }
 
   /** 浏览器半边每轮询一次就记一笔，/health 用它判断界面是否真的连上了。 */
@@ -844,27 +1643,28 @@ export class PetEngine {
 
   snapshot(): PetSnapshot {
     this.version += 1
-    const upcoming = this.reminders
-      .filter((item) => item.status === 'pending')
-      .sort((a, b) => a.at - b.at)
-    const recent = this.reminders
-      .filter((item) => item.status !== 'pending')
-      .sort((a, b) => b.at - a.at)
-      .slice(0, 5)
+    const sorted = [...this.reminders].sort((a, b) => {
+      const active = Number(b.enabled) - Number(a.enabled)
+      if (active !== 0) return active
+      if (a.status !== b.status) return a.status === 'pending' ? -1 : 1
+      return a.at - b.at
+    })
     return {
       ok: true,
       version: this.version,
       ts: Date.now(),
       agent: { state: this.agent, label: STATE_LABEL[this.agent], tool: this.toolName },
       bubble: this.active,
-      reminders: [...upcoming.slice(0, 20), ...recent],
+      reminders: sorted.slice(0, 100),
       counts: {
-        pending: upcoming.length,
+        pending: this.reminders.filter((item) => item.status === 'pending' && item.enabled).length,
         detected: this.reading.filter((item) => !item.applied).length,
       },
-      settings: this.settings,
+      // API Key 只在宿主进程里用，快照永远拿空字符串。
+      settings: { ...this.settings, apiKey: '' },
       reading: this.reading.slice(0, 20),
       tea: drinkSuggestion(new Date(), this.weather),
+      billing: this.billingSnapshot(),
       storage: { local: true, detectionDefaultOff: true },
     }
   }

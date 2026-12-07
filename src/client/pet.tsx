@@ -1,8 +1,22 @@
 /** 悬浮在 dsh Web UI 上的桌宠本体。 */
 
 import React from 'react'
-import type { BubbleAction, PetSnapshot } from '../types.ts'
-import { assetUrl, getBase, getState, probe, sendAction, sendSettings, setBase } from './api.ts'
+import type { BubbleAction, PetBubble, PetSnapshot, PriceRule, Reminder, RepeatType } from '../types.ts'
+import { formatCny, formatTokens } from '../pricing.ts'
+import {
+  addReminder,
+  assetUrl,
+  deleteReminder,
+  getBase,
+  getState,
+  probe,
+  refreshBilling,
+  rescanToday,
+  sendAction,
+  sendSettings,
+  setBase,
+  updateReminder,
+} from './api.ts'
 
 type View = 'front' | 'side' | 'back' | 'stand' | 'belly'
 type FxName =
@@ -32,18 +46,57 @@ const GREETINGS = ['嗯？', '在。', '我在这儿呢。', '你摸到我了。
 const BELLY_LINES = ['肚皮只给你看。', '别挠，痒。']
 const ACTION_LINES: Record<string, string[]> = {
   butterfly: ['有蝴蝶！', '你看，它飞过来了。'],
+  chase: ['追一下。', '跑起来！'],
+  drink: ['去喝口水。', '水杯呢？'],
   jump: ['嘿！', '跳一下。'],
   lie: ['趴一会儿。', '陪我躺会儿。'],
   roll: ['打个滚。', '肚皮给你看。'],
   sigh: ['唉——', '没什么，就是叹口气。'],
+  sleep: ['眯一会儿。', '有点困了。'],
   spin: ['转一圈。', '看好了。'],
 }
 
-/** pngseq_clean 里预渲染好的六种动作，循环播放时随机挑一个。 */
-const ACTIONS = ['butterfly', 'jump', 'lie', 'roll', 'sigh', 'spin'] as const
+/** 和独立版对齐：随机动作池包含九个片段；enter 只在入场时播。 */
+const ACTIONS = ['butterfly', 'chase', 'drink', 'jump', 'lie', 'roll', 'sigh', 'sleep', 'spin'] as const
+
+/** 独立版 engine.js 里的文本 → 动作规则，提醒和识别气泡共用。 */
+const ANIM_RULES: Array<{ re: RegExp; anim: string }> = [
+  { re: /(睡|休息|躺|累|困|放松|摸鱼|午休)/, anim: 'sleep' },
+  { re: /(喝水|喝点水|接水|接杯水|倒水|水杯|茶水|咖啡|牛奶)/, anim: 'drink' },
+  { re: /(久坐|坐了|坐久|坐着|追球)/, anim: 'chase' },
+  { re: /(运动|起来|站|走|活动|伸展|肩颈|眼睛|起身)/, anim: 'jump' },
+  { re: /(吃|饭|水果|零食)/, anim: 'spin' },
+  { re: /(开心|好耶|棒|顺利|完成|成功|厉害|恭喜)/, anim: 'spin' },
+  { re: /(别忘|注意|小心|尽快|马上|截止|重要|记得)/, anim: 'sigh' },
+  { re: /(摸摸|抱抱|可爱|喜欢|亲亲)/, anim: 'roll' },
+]
+
+function animForText(text: string): string {
+  const value = String(text || '')
+  for (const rule of ANIM_RULES) {
+    if (rule.re.test(value)) return rule.anim
+  }
+  return 'butterfly'
+}
+
+function animForBubble(bubble: PetBubble): string {
+  if (bubble.kind === 'reminder' || bubble.kind === 'detected') return animForText(bubble.text)
+  if (bubble.kind === 'confirm') return 'butterfly'
+  return 'butterfly'
+}
 
 const POS_KEY = 'dsh-corgi-pet:pos'
 const AUTO_BACK_MS = 30_000
+const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六']
+
+/** 设置弹窗的四个 tab；数据与隐私单独一页，改设置时不用一直往下滚。 */
+const SETTINGS_TABS = [
+  { id: 'general', label: '通用' },
+  { id: 'harness', label: 'Harness' },
+  { id: 'reminders', label: '提醒' },
+  { id: 'data', label: '数据与隐私' },
+] as const
+type SettingsTab = (typeof SETTINGS_TABS)[number]['id']
 
 function pick(lines: string[]): string {
   return lines[Math.floor(Math.random() * lines.length)]
@@ -90,6 +143,54 @@ function toLocalInput(ms: number): string {
   )}`
 }
 
+function formatReminder(item: Reminder): string {
+  const time = new Date(item.at).toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+  const repeat =
+    item.repeat === 'daily'
+      ? '每天'
+      : item.repeat === 'weekdays'
+        ? '工作日'
+        : item.repeat === 'weekly'
+          ? `每周${(item.weekdays?.length ? item.weekdays : [new Date(item.at).getDay()])
+              .slice()
+              .sort((a, b) => a - b)
+              .map((day) => WEEKDAYS[day])
+              .join('、')}`
+          : item.repeat === 'interval'
+            ? `每 ${item.intervalMinutes || 60} 分钟`
+            : '一次'
+  return `${time} · ${repeat}${item.enabled ? '' : ' · 已停用'}`
+}
+
+/** 复制失败时的兜底：老浏览器没有 clipboard API 也能用。 */
+function copyToClipboard(text: string): void {
+  try {
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text)
+      return
+    }
+  } catch {
+    // 走下面的兜底。
+  }
+  try {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    document.execCommand('copy')
+    document.body.removeChild(area)
+  } catch {
+    // 复制失败就算了，别打断桌宠。
+  }
+}
+
 export function PetOverlay(): React.ReactElement {
   const [snap, setSnap] = React.useState<PetSnapshot | null>(null)
   const [connected, setConnected] = React.useState(false)
@@ -102,15 +203,23 @@ export function PetOverlay(): React.ReactElement {
   const [hover, setHover] = React.useState(false)
   const [turnPose, setTurnPose] = React.useState<{ dx: number; mirror: boolean; scale: number } | null>(null)
   const [clips, setClips] = React.useState<Record<string, { file: string; loop?: boolean }>>({})
-  const [scripted, setScripted] = React.useState<{ name: string; seq: number } | null>(null)
+  const [scripted, setScripted] = React.useState<{ name: string; seq: number; loop?: boolean } | null>(null)
   const [videoFailed, setVideoFailed] = React.useState<Record<string, boolean>>({})
   const [manifestBase, setManifestBase] = React.useState(() => getBase())
   const [pos, setPos] = React.useState<{ x: number; y: number } | null>(() => loadPos())
-  const [panel, setPanel] = React.useState(false)
+  const [panel, setPanel] = React.useState<false | 'settings' | 'billing'>(false)
+  const [settingsTab, setSettingsTab] = React.useState<SettingsTab>('general')
   const [greeting, setGreeting] = React.useState<string | null>(null)
   const [dismissed, setDismissed] = React.useState<string | null>(null)
   const [editValue, setEditValue] = React.useState('')
   const [portInput, setPortInput] = React.useState(() => getBase())
+  const [apiKeyInput, setApiKeyInput] = React.useState('')
+  const [reminderText, setReminderText] = React.useState('')
+  const [reminderAt, setReminderAt] = React.useState(() => toLocalInput(Date.now() + 60 * 60_000))
+  const [reminderRepeat, setReminderRepeat] = React.useState<RepeatType>('once')
+  const [reminderWeekdays, setReminderWeekdays] = React.useState<number[]>(() => [new Date().getDay()])
+  const [reminderInterval, setReminderInterval] = React.useState(60)
+  const [editingReminder, setEditingReminder] = React.useState<string | null>(null)
   const prevAgent = React.useRef<string>('idle')
   const rootRef = React.useRef<HTMLDivElement | null>(null)
   const petRef = React.useRef<HTMLDivElement | null>(null)
@@ -131,6 +240,13 @@ export function PetOverlay(): React.ReactElement {
   const turnTimers = React.useRef<ReturnType<typeof setTimeout>[]>([])
   const clipSeq = React.useRef(0)
   const lastClip = React.useRef<string>('')
+  const quietRef = React.useRef(false)
+  const enteredRef = React.useRef(false)
+  const wasQuietRef = React.useRef(false)
+  const scriptedRef = React.useRef<{ name: string; seq: number; loop?: boolean } | null>(null)
+  React.useEffect(() => {
+    scriptedRef.current = scripted
+  }, [scripted])
 
   const playFx = React.useCallback((name: FxName, ms: number): void => {
     if (fxRef.current) clearTimeout(fxRef.current)
@@ -190,10 +306,10 @@ export function PetOverlay(): React.ReactElement {
 
   /** 播放 pngseq_clean 的动作片段；没有素材时返回 false，回退到旧的 CSS 动作。 */
   const playClip = React.useCallback(
-    (name: string): boolean => {
+    (name: string, loop = false): boolean => {
       if (!clips[name]) return false
       clipSeq.current += 1
-      setScripted({ name, seq: clipSeq.current })
+      setScripted({ name, seq: clipSeq.current, loop })
       return true
     },
     [clips],
@@ -253,15 +369,15 @@ export function PetOverlay(): React.ReactElement {
     touch()
     switch (agent) {
       case 'tool':
-        setView('stand')
+        if (!playClip('spin')) setView('stand')
         break
       case 'thinking':
         setView('front')
-        playFx('nod', 1200)
+        if (!playClip('sigh')) playFx('nod', 1200)
         break
       case 'waiting':
         setView('front')
-        playFx('paw', 1500)
+        if (!playClip('butterfly')) playFx('paw', 1500)
         break
       case 'done':
         setView('front')
@@ -286,12 +402,15 @@ export function PetOverlay(): React.ReactElement {
     setView('front')
     setGreeting(null)
     if (bubble.kind === 'reminder' || bubble.kind === 'detected' || bubble.kind === 'confirm') {
-      if (!playClip('butterfly')) playFx('call', 2100)
+      const anim = animForBubble(bubble)
+      if (!playClip(anim)) playFx('call', 2100)
     } else if (bubble.kind === 'done') {
+      if (!playClip('jump')) playFx('hop', 950)
+    } else if (bubble.kind === 'task') {
       if (!playClip('jump')) playFx('hop', 950)
     } else if (bubble.kind === 'error') {
       if (!playClip('sigh')) playFx('sad', 2200)
-    } else {
+    } else if (!quietRef.current) {
       playFx('nod', 1000)
     }
   }, [bubbleId, bubble?.kind, playClip, playFx, touch])
@@ -398,6 +517,7 @@ export function PetOverlay(): React.ReactElement {
   const randomAction = (): void => {
     touch()
     setView('front')
+    if (quietRef.current) return
     const names = ACTIONS.filter((name) => clips[name] && name !== lastClip.current)
     const name = names[Math.floor(Math.random() * names.length)] ?? ACTIONS[0]
     lastClip.current = name
@@ -441,13 +561,12 @@ export function PetOverlay(): React.ReactElement {
 
   const quickSit = (): void => {
     touch()
-    playClip('jump')
     void sendAction(undefined, 'quick-sit')
   }
 
   const quickQuiet = (): void => {
     touch()
-    playClip('lie')
+    if (!playClip('sleep', true)) playClip('lie')
     void sendAction(undefined, 'quick-quiet')
   }
 
@@ -569,6 +688,11 @@ export function PetOverlay(): React.ReactElement {
 
   const runAction = async (action: BubbleAction): Promise<void> => {
     if (!bubble) return
+    if (action.id === 'copy' || action.id === 'copy-error') {
+      copyToClipboard(bubble.copyText || bubble.text)
+      showGreeting('复制好了。')
+      return
+    }
     if (action.id === 'confirm-edit') {
       const parsed = editValue ? new Date(editValue).getTime() : bubble.candidate?.at
       await sendAction(bubble.id, 'confirm-edit', Number.isFinite(parsed) ? new Date(parsed as number).toISOString() : undefined)
@@ -583,6 +707,84 @@ export function PetOverlay(): React.ReactElement {
     if (next && snap) setSnap({ ...snap, settings: next })
   }
 
+  const reload = async (): Promise<void> => {
+    const next = await getState()
+    if (next) {
+      setConnected(true)
+      setSnap(next)
+    }
+  }
+
+  const resetReminderForm = (): void => {
+    setEditingReminder(null)
+    setReminderText('')
+    setReminderAt(toLocalInput(Date.now() + 60 * 60_000))
+    setReminderRepeat('once')
+    setReminderWeekdays([new Date().getDay()])
+    setReminderInterval(60)
+  }
+
+  const startEditReminder = (item: Reminder): void => {
+    setEditingReminder(item.id)
+    setReminderText(item.text)
+    setReminderAt(toLocalInput(item.at))
+    setReminderRepeat(item.repeat)
+    setReminderWeekdays(item.weekdays?.length ? item.weekdays : [new Date(item.at).getDay()])
+    setReminderInterval(item.intervalMinutes || 60)
+  }
+
+  const toggleWeekday = (day: number): void => {
+    setReminderWeekdays((prev) =>
+      prev.includes(day) ? prev.filter((value) => value !== day) : [...prev, day].sort((a, b) => a - b),
+    )
+  }
+
+  const submitReminder = async (): Promise<void> => {
+    const text = reminderText.trim()
+    const at = new Date(reminderAt).getTime()
+    if (!text || !Number.isFinite(at)) return
+    const payload = {
+      text,
+      at,
+      repeat: reminderRepeat,
+      weekdays: reminderRepeat === 'weekly' ? (reminderWeekdays.length ? reminderWeekdays : [new Date(at).getDay()]) : undefined,
+      intervalMinutes: reminderRepeat === 'interval' ? reminderInterval : undefined,
+    }
+    if (editingReminder) await updateReminder(editingReminder, payload)
+    else await addReminder(payload)
+    resetReminderForm()
+    await reload()
+  }
+
+  const toggleReminder = async (item: Reminder): Promise<void> => {
+    await updateReminder(item.id, { enabled: !item.enabled })
+    await reload()
+  }
+
+  const removeReminderById = async (id: string): Promise<void> => {
+    await deleteReminder(id)
+    if (editingReminder === id) resetReminderForm()
+    await reload()
+  }
+
+  const saveApiKey = async (): Promise<void> => {
+    const key = apiKeyInput.trim()
+    if (!key) return
+    await update({ apiKey: key })
+    setApiKeyInput('')
+  }
+
+  const clearApiKey = async (): Promise<void> => {
+    await update({ apiKey: '__clear__' })
+    setApiKeyInput('')
+  }
+
+  const changePrice = (kind: 'flash' | 'pro', key: keyof PriceRule, raw: string): void => {
+    const current = (kind === 'flash' ? settings?.priceFlash : settings?.pricePro) || {}
+    const next: Partial<PriceRule> = { ...current, [key]: raw === '' ? undefined : Number(raw) }
+    void update(kind === 'flash' ? { priceFlash: next } : { pricePro: next })
+  }
+
   const reconnect = async (): Promise<void> => {
     setBase(portInput)
     setManifestBase(portInput)
@@ -595,7 +797,12 @@ export function PetOverlay(): React.ReactElement {
   }
 
   const settings = snap?.settings
-  const showSettings = panel && settings
+  const billing = snap?.billing
+  const showSettings = panel === 'settings' && settings
+  const showBilling = panel === 'billing' && billing
+  const quiet = Boolean(settings && settings.quietUntil > Date.now())
+  // 在渲染期同步给 ref，保证先声明的气泡 effect 也能读到最新的安静状态。
+  quietRef.current = quiet
   // 预渲染动画清单：有对应状态的 WebM 就用视频，没有就回退静态立绘。
   React.useEffect(() => {
     let alive = true
@@ -610,14 +817,44 @@ export function PetOverlay(): React.ReactElement {
     }
   }, [manifestBase])
 
-  // 随机动作：按设置间隔从六种预渲染动作里挑一个播，不打断气泡和拖拽。
+  // 入场：素材就绪后先播 enter；安静模式直接睡。
+  React.useEffect(() => {
+    if (!clips.enter || enteredRef.current) return
+    enteredRef.current = true
+    if (quietRef.current) {
+      playClip('sleep', true)
+    } else {
+      playClip('enter')
+    }
+  }, [clips.enter, playClip])
+
+  // 安静模式：锁定 sleep 循环；解除后随机换一个动作。
+  React.useEffect(() => {
+    if (quiet) {
+      wasQuietRef.current = true
+      playClip('sleep', true)
+      return
+    }
+    if (!wasQuietRef.current) return
+    wasQuietRef.current = false
+    if (scriptedRef.current?.name === 'sleep' && scriptedRef.current.loop) setScripted(null)
+    randomAction()
+  }, [quiet, playClip])
+
+  // 动作片段播完：安静模式下自动回到睡觉循环。
+  const onClipEnded = React.useCallback((): void => {
+    setScripted(null)
+    if (quietRef.current) playClip('sleep', true)
+  }, [playClip])
+
+  // 随机动作：按设置间隔从九个预渲染动作里挑一个播，不打断气泡和拖拽。
   // 依赖只放布尔量，避免每秒轮询生成的新 bubble 对象把计时器重置掉。
   const hasBubble = Boolean(bubble)
   React.useEffect(() => {
     const minutes = settings?.actionIntervalMinutes ?? 5
     if (!minutes) return
     const timer = window.setInterval(() => {
-      if (hasBubble || panel || dragging) return
+      if (hasBubble || panel || dragging || quiet) return
       const names = ACTIONS.filter((name) => clips[name])
       const pool = names.filter((name) => name !== lastClip.current)
       const name = pool[Math.floor(Math.random() * pool.length)]
@@ -626,7 +863,7 @@ export function PetOverlay(): React.ReactElement {
       playClip(name)
     }, minutes * 60_000)
     return () => window.clearInterval(timer)
-  }, [settings?.actionIntervalMinutes, clips, hasBubble, panel, dragging, playClip])
+  }, [settings?.actionIntervalMinutes, clips, hasBubble, panel, dragging, quiet, playClip])
 
   const clipName =
     scripted && clips[scripted.name] && !videoFailed[scripted.name] ? scripted.name : null
@@ -657,6 +894,7 @@ export function PetOverlay(): React.ReactElement {
       data-dragging={dragging ? '1' : '0'}
       data-walk={agent === 'tool' && !fx && !dragging && view === 'stand' ? '1' : '0'}
       data-breathe={agent === 'idle' && !greeting && !scripted ? '1' : '0'}
+      data-panel={panel || ''}
     >
       {text ? (
         <div className={`dshc-bubble${kind === 'greeting' ? '' : ' dshc-fade'}`}>
@@ -665,6 +903,7 @@ export function PetOverlay(): React.ReactElement {
             <span>{connected ? agentLabel(agent) : '未连接本地服务'}</span>
           </div>
           <p className="dshc-text">{text}</p>
+          {!greeting && bubble?.meta ? <div className="dshc-meta">{bubble.meta}</div> : null}
           {bubble?.kind === 'edit' ? (
             <div className="dshc-edit">
               <input type="datetime-local" value={editValue} onChange={(event) => setEditValue(event.target.value)} />
@@ -745,10 +984,10 @@ export function PetOverlay(): React.ReactElement {
                         className="dshc-video"
                         src={`${manifestBase}/anim/${clip.file}`}
                         autoPlay
-                        loop={false}
+                        loop={Boolean(scripted.loop)}
                         muted
                         playsInline
-                        onEnded={() => setScripted(null)}
+                        onEnded={onClipEnded}
                         onError={() => {
                           setVideoFailed((prev) => ({ ...prev, [clipName]: true }))
                           setScripted(null)
@@ -819,10 +1058,21 @@ export function PetOverlay(): React.ReactElement {
           </button>
           <button
             type="button"
+            className="dshc-quick"
+            onClick={() => {
+              showHover()
+              setPanel((value) => (value === 'billing' ? false : 'billing'))
+            }}
+          >
+            账单
+            {snap?.billing.lowBalance ? <i className="dshc-dot" aria-label="余额偏低" /> : null}
+          </button>
+          <button
+            type="button"
             className="dshc-quick strong"
             onClick={() => {
               showHover()
-              setPanel((value) => !value)
+              setPanel((value) => (value === 'settings' ? false : 'settings'))
             }}
           >
             设置
@@ -830,134 +1080,516 @@ export function PetOverlay(): React.ReactElement {
         </div>
       </div>
 
-      {showSettings ? (
-        <div className="dshc-panel">
+      {showBilling ? (
+        <div className="dshc-panel dshc-billing">
           <h4>
-            嗨皮 · 设置
+            嗨皮 · 账单
             <button type="button" onClick={() => setPanel(false)}>
               收起
             </button>
           </h4>
-          <div className="dshc-row">
-            <span>对话里的提醒识别</span>
-            <button
-              type="button"
-              className="dshc-switch"
-              data-on={settings.detection ? '1' : '0'}
-              aria-label="对话里的提醒识别"
-              onClick={() => void update({ detection: !settings.detection })}
-            />
+          <div className="dshc-balance">
+            <span>DeepSeek 余额</span>
+            <strong>
+              {billing.balance.source === 'none' ? '未配置' : `¥${billing.balance.total}`}
+            </strong>
+            <em>
+              {billing.balance.source === 'none'
+                ? billing.balance.error || '登录 dsh 账号或填 API Key 后可查'
+                : `${billing.balance.source === 'account' ? '官方账号' : 'API Key'} · ${
+                    billing.balance.updatedAt
+                      ? new Date(billing.balance.updatedAt).toLocaleTimeString('zh-CN', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })
+                      : '—'
+                  }`}
+            </em>
           </div>
-          <div className="dshc-row">
-            <span>喝水提醒</span>
-            <button
-              type="button"
-              className="dshc-switch"
-              data-on={settings.water ? '1' : '0'}
-              aria-label="喝水提醒"
-              onClick={() => void update({ water: !settings.water })}
-            />
+          <div className="dshc-bill-grid">
+            <div>
+              <span>充值余额</span>
+              <b>¥{billing.balance.toppedUp}</b>
+            </div>
+            <div>
+              <span>赠送余额</span>
+              <b>¥{billing.balance.granted}</b>
+            </div>
+            <div>
+              <span>今日消耗</span>
+              <b>{formatCny(billing.today.costCny)}</b>
+            </div>
+            <div>
+              <span>今日 Token</span>
+              <b>{formatTokens(billing.today.totalTokens)}</b>
+            </div>
+            <div>
+              <span>当前会话</span>
+              <b>{formatCny(billing.session.costCny)}</b>
+            </div>
+            <div>
+              <span>会话 Token</span>
+              <b>{formatTokens(billing.session.totalTokens)}</b>
+            </div>
           </div>
-          <div className="dshc-row">
-            <span>久坐提醒</span>
-            <button
-              type="button"
-              className="dshc-switch"
-              data-on={settings.sit ? '1' : '0'}
-              aria-label="久坐提醒"
-              onClick={() => void update({ sit: !settings.sit })}
-            />
-          </div>
-          <div className="dshc-row">
-            <span>工作时段</span>
+          <div className="dshc-bill-foot">
             <span>
-              <input type="time" value={settings.workStart} onChange={(event) => void update({ workStart: event.target.value })} />
-              <input type="time" value={settings.workEnd} onChange={(event) => void update({ workEnd: event.target.value })} />
+              {billing.session.model} · {billing.priceMode === 'peak' ? '高峰计价' : '空闲计价'}
+            </span>
+            <span>
+              {billing.today.loading
+                ? '今日统计中…'
+                : `今日 ${billing.today.sessions} 个会话${billing.today.partial ? '（部分）' : ''}`}
             </span>
           </div>
           <div className="dshc-row">
-            <span>久坐间隔（分钟）</span>
-            <input
-              type="number"
-              min={15}
-              max={240}
-              value={settings.sitIntervalMinutes}
-              onChange={(event) => void update({ sitIntervalMinutes: Number(event.target.value) })}
-            />
+            <span>手动刷新</span>
+            <span>
+              <button type="button" className="dshc-mini" onClick={() => void refreshBilling()}>
+                余额
+              </button>
+              <button type="button" className="dshc-mini" onClick={() => void rescanToday()}>
+                重算今日
+              </button>
+            </span>
           </div>
-          <div className="dshc-row">
-            <span>随机动作间隔（分钟）</span>
-            <input
-              type="number"
-              min={1}
-              max={120}
-              value={settings.actionIntervalMinutes}
-              onChange={(event) => void update({ actionIntervalMinutes: Number(event.target.value) })}
-            />
-          </div>
-          <div className="dshc-row">
-            <span>安静 1 小时</span>
-            <button
-              type="button"
-              className="dshc-mini"
-              onClick={() => void update({ quietUntil: Date.now() + 60 * 60 * 1000 })}
-            >
-              {settings.quietUntil > Date.now() ? '安静中' : '开始'}
-            </button>
-          </div>
-          <div className="dshc-row">
-            <span>宠物位置</span>
-            <button
-              type="button"
-              className="dshc-mini"
-              onClick={() => {
-                try {
-                  localStorage.removeItem(POS_KEY)
-                } catch {
-                  // ignore
-                }
-                setPos(null)
-              }}
-            >
-              回到默认位置
-            </button>
-          </div>
-          <div className="dshc-sep" />
-          <div className="dshc-row">
-            <span>它读到了什么</span>
-            <button type="button" className="dshc-mini" onClick={() => void sendAction(undefined, 'clear-reading')}>
-              一键清空
-            </button>
-          </div>
-          {snap.reading.length ? (
-            <ul className="dshc-reading">
-              {snap.reading.slice(0, 5).map((item) => (
-                <li key={item.id}>
-                  <b>
-                    {item.text}
-                    {item.when ? <em> · {item.when}</em> : null}
-                  </b>
-                  {item.evidence}
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <div className="dshc-empty">还没有读过对话。识别默认关闭，打开后只读最近几轮。</div>
-          )}
-          <div className="dshc-warn">原文只在内存里，不落盘、不上传；只存动作短句、绝对时间和指纹。</div>
-          <div className="dshc-sep" />
-          <div className="dshc-row">
-            <span>本地服务</span>
-            <input type="text" value={portInput} onChange={(event) => setPortInput(event.target.value)} />
-          </div>
-          <div className="dshc-row">
-            <span>{connected ? '已连接' : '未连接'}</span>
-            <button type="button" className="dshc-mini" onClick={() => void reconnect()}>
-              重新连接
-            </button>
-          </div>
-          <p className="dshc-note">提醒只存在这台机器上。关掉浏览器或退出 dsh，提醒就不会响。</p>
+          {billing.lowBalance ? (
+            <div className="dshc-warn">余额低于 ¥{billing.threshold}，记得充一下。</div>
+          ) : null}
+          {billing.balance.error && billing.balance.source !== 'none' ? (
+            <div className="dshc-note">{billing.balance.error}</div>
+          ) : null}
+          <p className="dshc-note">
+            费用按 DeepSeek 官方目录价估算，最终以官方账单为准。余额需要 dsh 账号登录或 API Key，Key 只留在本机。
+          </p>
         </div>
+      ) : null}
+
+      {showSettings ? (
+        <>
+          <div className="dshc-scrim" onClick={() => setPanel(false)} />
+          <div className="dshc-panel dshc-settings" role="dialog" aria-label="嗨皮设置">
+            <div className="dshc-panel-head">
+              <h4>嗨皮 · 设置</h4>
+              <button type="button" onClick={() => setPanel(false)}>
+                收起
+              </button>
+            </div>
+            <div className="dshc-tabs" role="tablist">
+              {SETTINGS_TABS.map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  className="dshc-tab"
+                  data-on={settingsTab === tab.id ? '1' : '0'}
+                  aria-selected={settingsTab === tab.id}
+                  onClick={() => setSettingsTab(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+            <div className="dshc-tab-body">
+              {settingsTab === 'general' ? (
+                <>
+                  <div className="dshc-row">
+                    <span>对话里的提醒识别</span>
+                    <button
+                      type="button"
+                      className="dshc-switch"
+                      data-on={settings.detection ? '1' : '0'}
+                      aria-label="对话里的提醒识别"
+                      onClick={() => void update({ detection: !settings.detection })}
+                    />
+                  </div>
+                  <div className="dshc-row">
+                    <span>喝水提醒</span>
+                    <button
+                      type="button"
+                      className="dshc-switch"
+                      data-on={settings.water ? '1' : '0'}
+                      aria-label="喝水提醒"
+                      onClick={() => void update({ water: !settings.water })}
+                    />
+                  </div>
+                  <div className="dshc-row">
+                    <span>久坐提醒</span>
+                    <button
+                      type="button"
+                      className="dshc-switch"
+                      data-on={settings.sit ? '1' : '0'}
+                      aria-label="久坐提醒"
+                      onClick={() => void update({ sit: !settings.sit })}
+                    />
+                  </div>
+                  <div className="dshc-row">
+                    <span>工作时段</span>
+                    <span>
+                      <input type="time" value={settings.workStart} onChange={(event) => void update({ workStart: event.target.value })} />
+                      <input type="time" value={settings.workEnd} onChange={(event) => void update({ workEnd: event.target.value })} />
+                    </span>
+                  </div>
+                  <div className="dshc-row">
+                    <span>久坐间隔（分钟）</span>
+                    <input
+                      type="number"
+                      min={15}
+                      max={240}
+                      value={settings.sitIntervalMinutes}
+                      onChange={(event) => void update({ sitIntervalMinutes: Number(event.target.value) })}
+                    />
+                  </div>
+                  <div className="dshc-row">
+                    <span>随机动作间隔（分钟）</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={120}
+                      value={settings.actionIntervalMinutes}
+                      onChange={(event) => void update({ actionIntervalMinutes: Number(event.target.value) })}
+                    />
+                  </div>
+                  <div className="dshc-sep" />
+                  <div className="dshc-row">
+                    <span>安静 1 小时</span>
+                    <button
+                      type="button"
+                      className="dshc-mini"
+                      onClick={() => void update({ quietUntil: Date.now() + 60 * 60 * 1000 })}
+                    >
+                      {settings.quietUntil > Date.now() ? '安静中' : '开始'}
+                    </button>
+                  </div>
+                  <div className="dshc-row">
+                    <span>宠物位置</span>
+                    <button
+                      type="button"
+                      className="dshc-mini"
+                      onClick={() => {
+                        try {
+                          localStorage.removeItem(POS_KEY)
+                        } catch {
+                          // ignore
+                        }
+                        setPos(null)
+                      }}
+                    >
+                      回到默认位置
+                    </button>
+                  </div>
+                  <p className="dshc-note">
+                    识别开启后每轮只读最近几轮对话，原文不落盘；提醒和设置都只存在这台机器上。
+                  </p>
+                </>
+              ) : null}
+
+              {settingsTab === 'harness' ? (
+                <>
+                  <div className="dshc-note dshc-note-top">
+                    本插件只对接 DeepSeek Harness，不需要配置其它 Agent 接入。
+                  </div>
+                  <div className="dshc-field">
+                    <label>Harness 目录</label>
+                    <input
+                      type="text"
+                      placeholder="留空 = $DSH_HOME 或 ~/.dsh"
+                      value={settings.dshHome}
+                      onChange={(event) => void update({ dshHome: event.target.value })}
+                    />
+                    <span className="dshc-hint">会话日志所在目录；留空自动读取环境变量。</span>
+                  </div>
+                  <div className="dshc-row">
+                    <span>今日扫描上限</span>
+                    <input
+                      type="number"
+                      min={20}
+                      max={500}
+                      value={settings.scanMaxSessions}
+                      onChange={(event) => void update({ scanMaxSessions: Number(event.target.value) })}
+                    />
+                  </div>
+                  <div className="dshc-field">
+                    <label>余额来源</label>
+                    <select
+                      value={settings.balanceMode}
+                      onChange={(event) => void update({ balanceMode: event.target.value as 'auto' | 'manual' })}
+                    >
+                      <option value="auto">自动获取（官方账号 / dsh 凭据 / 环境变量）</option>
+                      <option value="manual">手动填 API Key</option>
+                    </select>
+                  </div>
+                  <div className="dshc-sep" />
+                  <div className="dshc-row">
+                    <span>低余额提醒（元）</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100000}
+                      value={settings.lowBalanceThreshold}
+                      onChange={(event) => void update({ lowBalanceThreshold: Number(event.target.value) })}
+                    />
+                  </div>
+                  <div className="dshc-row">
+                    <span>余额刷新（秒）</span>
+                    <input
+                      type="number"
+                      min={15}
+                      max={3600}
+                      value={settings.balanceRefreshSeconds}
+                      onChange={(event) => void update({ balanceRefreshSeconds: Number(event.target.value) })}
+                    />
+                  </div>
+                  <div className="dshc-row">
+                    <span>峰谷计价</span>
+                    <button
+                      type="button"
+                      className="dshc-switch"
+                      data-on={settings.peakMultiplier > 1 ? '1' : '0'}
+                      aria-label="峰谷计价"
+                      onClick={() => void update({ peakMultiplier: settings.peakMultiplier > 1 ? 1 : 2 })}
+                    />
+                  </div>
+                  <div className="dshc-field">
+                    <label>高峰窗口</label>
+                    <input
+                      type="text"
+                      placeholder="9-12, 14-18"
+                      value={settings.peakWindows}
+                      onChange={(event) => void update({ peakWindows: event.target.value })}
+                    />
+                    <span className="dshc-hint">格式如 9-12, 14-18；只在工作日生效，倍率 ×2。</span>
+                  </div>
+                  <details className="dshc-prices">
+                    <summary>价格覆盖（元 / 百万 tokens）</summary>
+                    {(['flash', 'pro'] as const).map((kind) => {
+                      const rule = kind === 'flash' ? settings.priceFlash : settings.pricePro
+                      const fallback = kind === 'flash' ? { input: 1, cache: 0.02, output: 4 } : { input: 4.5, cache: 0.15, output: 13.5 }
+                      return (
+                        <div className="dshc-price-row" key={kind}>
+                          <span>{kind === 'flash' ? 'Flash' : 'Pro'}</span>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min={0}
+                            placeholder={`输入 ${fallback.input}`}
+                            value={rule?.inputCnyPerMillion ?? ''}
+                            onChange={(event) => changePrice(kind, 'inputCnyPerMillion', event.target.value)}
+                          />
+                          <input
+                            type="number"
+                            step="0.01"
+                            min={0}
+                            placeholder={`缓存 ${fallback.cache}`}
+                            value={rule?.cacheReadCnyPerMillion ?? ''}
+                            onChange={(event) => changePrice(kind, 'cacheReadCnyPerMillion', event.target.value)}
+                          />
+                          <input
+                            type="number"
+                            step="0.01"
+                            min={0}
+                            placeholder={`输出 ${fallback.output}`}
+                            value={rule?.outputCnyPerMillion ?? ''}
+                            onChange={(event) => changePrice(kind, 'outputCnyPerMillion', event.target.value)}
+                          />
+                        </div>
+                      )
+                    })}
+                    <p className="dshc-note">留空用内置价；缓存写入默认 0。</p>
+                  </details>
+                  {settings.balanceMode === 'manual' ? (
+                    <>
+                      <div className="dshc-field">
+                        <label>API Key</label>
+                        <div className="dshc-inline">
+                          <input
+                            type="password"
+                            placeholder={billing?.balance.source === 'apikey' ? '已配置，留空不改' : '填 DeepSeek API Key'}
+                            value={apiKeyInput}
+                            onChange={(event) => setApiKeyInput(event.target.value)}
+                          />
+                          <button type="button" className="dshc-mini" onClick={() => void saveApiKey()}>
+                            保存
+                          </button>
+                          <button type="button" className="dshc-mini" onClick={() => void clearApiKey()}>
+                            清除
+                          </button>
+                        </div>
+                      </div>
+                      <div className="dshc-warn">
+                        手填 Key 只写在本机 state.json（权限 0600），不会出现在 /state 快照里。
+                      </div>
+                    </>
+                  ) : (
+                    <div className="dshc-note">
+                      自动模式按「官方账号 → dsh 凭据 → 环境变量 DEEPSEEK_API_KEY」顺序取，不读手填 Key。
+                    </div>
+                  )}
+                  <div className="dshc-sep" />
+                  <details className="dshc-advanced">
+                    <summary>高级 · 本地服务地址</summary>
+                    <div className="dshc-field">
+                      <label>本地服务</label>
+                      <div className="dshc-inline">
+                        <input type="text" value={portInput} onChange={(event) => setPortInput(event.target.value)} />
+                        <button type="button" className="dshc-mini" onClick={() => void reconnect()}>
+                          重新连接
+                        </button>
+                      </div>
+                      <span className="dshc-hint">
+                        {connected ? '已连接本地桥' : '未连接本地桥'} · 默认 127.0.0.1:43110；端口被占用时插件会自动改用
+                        43110–43119 里的空闲端口。
+                      </span>
+                    </div>
+                    <p className="dshc-note">
+                      一般不用改：这是插件自己做同机通信用的地址，不是需要手动启动的服务。同一台机器跑多个 dsh
+                      时，给另一个实例设置环境变量 DSH_CORGI_PET_PORT，再在这里填对应端口。
+                    </p>
+                  </details>
+                </>
+              ) : null}
+
+              {settingsTab === 'reminders' ? (
+                <>
+                  <div className="dshc-row">
+                    <span>提醒计划</span>
+                    <span>{snap.counts.pending} 条待触发</span>
+                  </div>
+                  {snap.reminders.length ? (
+                    <ul className="dshc-reminders">
+                      {snap.reminders.slice(0, 20).map((item) => (
+                        <li key={item.id}>
+                          <div>
+                            <b>{item.text}</b>
+                            <em>{formatReminder(item)}</em>
+                          </div>
+                          <div className="dshc-reminder-ops">
+                            <button
+                              type="button"
+                              className="dshc-switch"
+                              data-on={item.enabled ? '1' : '0'}
+                              aria-label={`${item.text}启停`}
+                              onClick={() => void toggleReminder(item)}
+                            />
+                            <button type="button" className="dshc-mini" onClick={() => startEditReminder(item)}>
+                              编辑
+                            </button>
+                            <button type="button" className="dshc-mini" onClick={() => void removeReminderById(item.id)}>
+                              删除
+                            </button>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="dshc-empty">还没有提醒。填好下面的内容和时间，点「添加提醒」。</div>
+                  )}
+                  <div className="dshc-sep" />
+                  <div className="dshc-form-title">{editingReminder ? '编辑提醒' : '新建提醒'}</div>
+                  <div className="dshc-reminder-form">
+                    <input
+                      className="dshc-span2"
+                      type="text"
+                      placeholder="提醒我…（例如：开会、喝水、收快递）"
+                      value={reminderText}
+                      onChange={(event) => setReminderText(event.target.value)}
+                    />
+                    <input
+                      type="datetime-local"
+                      className="dshc-span2"
+                      value={reminderAt}
+                      onChange={(event) => setReminderAt(event.target.value)}
+                    />
+                    <select
+                      className="dshc-span2"
+                      value={reminderRepeat}
+                      onChange={(event) => setReminderRepeat(event.target.value as RepeatType)}
+                    >
+                      <option value="once">一次</option>
+                      <option value="daily">每天</option>
+                      <option value="weekdays">工作日</option>
+                      <option value="weekly">每周</option>
+                      <option value="interval">按间隔</option>
+                    </select>
+                    {reminderRepeat === 'weekly' ? (
+                      <div className="dshc-weekdays dshc-span2">
+                        <span className="dshc-hint">重复星期</span>
+                        {WEEKDAYS.map((label, index) => (
+                          <button
+                            key={label}
+                            type="button"
+                            className="dshc-weekday"
+                            data-on={reminderWeekdays.includes(index) ? '1' : '0'}
+                            onClick={() => toggleWeekday(index)}
+                          >
+                            周{label}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                    {reminderRepeat === 'interval' ? (
+                      <label className="dshc-span2 dshc-inline">
+                        <span>每</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={1440}
+                          value={reminderInterval}
+                          onChange={(event) => setReminderInterval(Number(event.target.value))}
+                        />
+                        <span>分钟提醒一次</span>
+                      </label>
+                    ) : null}
+                    <div className="dshc-form-actions dshc-span2">
+                      <button type="button" className="dshc-btn primary" onClick={() => void submitReminder()}>
+                        {editingReminder ? '保存修改' : '添加提醒'}
+                      </button>
+                      {editingReminder ? (
+                        <button type="button" className="dshc-mini" onClick={resetReminderForm}>
+                          取消
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="dshc-note">重复提醒按触发时间的时分计算；错过超过 15 分钟会顺延到下一次。</div>
+                  <div className="dshc-note">提醒只存在这台机器上。关掉浏览器或退出 dsh，提醒就不会响。</div>
+                </>
+              ) : null}
+
+              {settingsTab === 'data' ? (
+                <>
+                  <div className="dshc-row">
+                    <span>它读到了什么</span>
+                    <button type="button" className="dshc-mini" onClick={() => void sendAction(undefined, 'clear-reading')}>
+                      一键清空
+                    </button>
+                  </div>
+                  {snap.reading.length ? (
+                    <ul className="dshc-reading">
+                      {snap.reading.slice(0, 8).map((item) => (
+                        <li key={item.id}>
+                          <b>
+                            {item.text}
+                            {item.when ? <em> · {item.when}</em> : null}
+                          </b>
+                          {item.evidence}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="dshc-empty">还没有读过对话。识别默认关闭，打开后只读最近几轮。</div>
+                  )}
+                  <div className="dshc-warn">原文只在内存里，不落盘、不上传；只存动作短句、绝对时间和指纹。</div>
+                  <div className="dshc-sep" />
+                  <div className="dshc-note">
+                    落盘内容只有设置、提醒、按天聚合的用量和余额快照，位置在
+                    <code> $DSH_HOME/corgi-pet/</code>。
+                  </div>
+                </>
+              ) : null}
+            </div>
+          </div>
+        </>
       ) : null}
     </div>
   )

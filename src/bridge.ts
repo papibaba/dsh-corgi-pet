@@ -10,6 +10,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { PetEngine } from './engine.ts'
+import type { Reminder, RepeatType } from './types.ts'
 
 const ASSET_WHITELIST = new Set([
   'pet-front.webp',
@@ -22,6 +23,9 @@ const ASSET_WHITELIST = new Set([
   'pet-ear-l.webp',
   'pet-ear-r.webp',
 ])
+
+/** 首选端口被占时依次尝试的备用端口，和浏览器半边的探测范围保持一致。 */
+const FALLBACK_PORTS = Array.from({ length: 10 }, (_, index) => 43110 + index)
 
 function cors(origin: string | undefined, res: ServerResponse): void {
   const allowed =
@@ -68,6 +72,7 @@ function readBody(req: IncomingMessage): Promise<unknown> {
 
 export class Bridge {
   private server: Server | null = null
+  private port = 0
 
   constructor(
     private readonly engine: PetEngine,
@@ -76,20 +81,47 @@ export class Bridge {
 
   start(): void {
     if (this.server) return
-    const server = createServer((req, res) => {
-      void this.handle(req, res)
-    })
-    this.server = server
-    server.on('error', (error) => {
-      // 端口被占时不阻塞 dsh 启动，客户端会显示「未连接」。
-      console.warn(`[dsh-corgi-pet] bridge unavailable on 127.0.0.1:${this.engine.getPort()}:`, error)
-    })
-    server.listen(this.engine.getPort(), '127.0.0.1')
+    const preferred = this.engine.getPort()
+    const candidates = [preferred, ...FALLBACK_PORTS.filter((port) => port !== preferred)]
+    this.tryListen(candidates, 0)
   }
 
   stop(): void {
     this.server?.close()
     this.server = null
+  }
+
+  /** 依次尝试候选端口；只有端口占用才换下一个，其它错误直接报出来。 */
+  private tryListen(candidates: number[], index: number): void {
+    if (this.server) return
+    if (index >= candidates.length) {
+      console.warn(`[dsh-corgi-pet] no free bridge port in ${candidates.join(', ')}`)
+      return
+    }
+    const port = candidates[index]
+    const server = createServer((req, res) => {
+      void this.handle(req, res)
+    })
+    const onError = (error: NodeJS.ErrnoException): void => {
+      server.removeListener('listening', onListening)
+      if (error.code === 'EADDRINUSE' || error.code === 'EACCES') {
+        this.tryListen(candidates, index + 1)
+        return
+      }
+      console.warn(`[dsh-corgi-pet] bridge unavailable on 127.0.0.1:${port}:`, error)
+    }
+    const onListening = (): void => {
+      server.removeListener('error', onError)
+      server.on('error', (error) => {
+        console.warn(`[dsh-corgi-pet] bridge error on 127.0.0.1:${port}:`, error)
+      })
+      this.server = server
+      this.port = port
+      this.engine.setPort(port)
+    }
+    server.once('error', onError)
+    server.once('listening', onListening)
+    server.listen(port, '127.0.0.1')
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -144,6 +176,62 @@ export class Bridge {
         this.engine.act(body.bubbleId, body.action, typeof body.value === 'string' ? body.value : undefined)
       }
       json(res, 200, { ok: true })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/billing/refresh') {
+      this.engine.refreshBillingNow()
+      json(res, 200, { ok: true })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/billing/rescan') {
+      this.engine.rescanTodayNow()
+      json(res, 200, { ok: true })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/reminders') {
+      const body = (await readBody(req)) as {
+        text?: string
+        at?: number
+        repeat?: string
+        weekdays?: number[]
+        intervalMinutes?: number
+      }
+      const repeat =
+        body.repeat === 'daily' ||
+        body.repeat === 'weekly' ||
+        body.repeat === 'weekdays' ||
+        body.repeat === 'interval' ||
+        body.repeat === 'once'
+          ? (body.repeat as RepeatType)
+          : undefined
+      const reminder = this.engine.addReminder({
+        text: typeof body.text === 'string' ? body.text : '',
+        at: Number(body.at),
+        repeat,
+        weekdays: Array.isArray(body.weekdays) ? body.weekdays.map(Number) : undefined,
+        intervalMinutes: Number(body.intervalMinutes),
+      })
+      json(res, 200, { ok: Boolean(reminder), reminder })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/reminders/update') {
+      const body = (await readBody(req)) as Record<string, unknown> & { id?: string }
+      const reminder =
+        typeof body.id === 'string'
+          ? this.engine.updateReminder(body.id, body as Partial<Reminder>)
+          : null
+      json(res, 200, { ok: Boolean(reminder), reminder })
+      return
+    }
+
+    if (req.method === 'POST' && path === '/reminders/delete') {
+      const body = (await readBody(req)) as { id?: string }
+      const ok = typeof body.id === 'string' ? this.engine.removeReminder(body.id) : false
+      json(res, 200, { ok })
       return
     }
 
