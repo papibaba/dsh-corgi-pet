@@ -801,6 +801,8 @@ export function PetOverlay(): React.ReactElement {
   const showSettings = panel === 'settings' && settings
   const showBilling = panel === 'billing' && billing
   const quiet = Boolean(settings && settings.quietUntil > Date.now())
+  // 老宿主没有 quietMinutes 字段时回退默认 60 分钟，输入框不会是空的。
+  const quietMinutes = Math.max(1, Math.round(settings?.quietMinutes || 60))
   // 在渲染期同步给 ref，保证先声明的气泡 effect 也能读到最新的安静状态。
   quietRef.current = quiet
   // 预渲染动画清单：有对应状态的 WebM 就用视频，没有就回退静态立绘。
@@ -1034,26 +1036,27 @@ export function PetOverlay(): React.ReactElement {
           onFocus={showHover}
           onBlur={hideHover}
         >
-          <button type="button" className="dshc-quick" onClick={quickPat}>
+          <button type="button" className="dshc-quick" disabled={quiet} onClick={quickPat}>
             摸摸
           </button>
           <button
             type="button"
             className="dshc-quick"
+            disabled={quiet}
             onClick={() => void sendAction(undefined, 'brief')}
           >
             简报
           </button>
-          <button type="button" className="dshc-quick" onClick={quickSpin}>
+          <button type="button" className="dshc-quick" disabled={quiet} onClick={quickSpin}>
             转圈
           </button>
-          <button type="button" className="dshc-quick" onClick={quickWater}>
+          <button type="button" className="dshc-quick" disabled={quiet} onClick={quickWater}>
             喝水
           </button>
-          <button type="button" className="dshc-quick" onClick={quickSit}>
+          <button type="button" className="dshc-quick" disabled={quiet} onClick={quickSit}>
             起身
           </button>
-          <button type="button" className="dshc-quick" onClick={quickQuiet}>
+          <button type="button" className="dshc-quick" disabled={quiet} onClick={quickQuiet}>
             安静
           </button>
           <button
@@ -1252,14 +1255,43 @@ export function PetOverlay(): React.ReactElement {
                   </div>
                   <div className="dshc-sep" />
                   <div className="dshc-row">
-                    <span>安静 1 小时</span>
-                    <button
-                      type="button"
-                      className="dshc-mini"
-                      onClick={() => void update({ quietUntil: Date.now() + 60 * 60 * 1000 })}
-                    >
-                      {settings.quietUntil > Date.now() ? '安静中' : '开始'}
-                    </button>
+                    <span>安静模式</span>
+                    <span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={480}
+                        value={quietMinutes}
+                        aria-label="安静时长（分钟）"
+                        onChange={(event) => {
+                          const minutes = Math.round(Number(event.target.value))
+                          if (!Number.isFinite(minutes) || minutes < 1) return
+                          void update({
+                            quietMinutes: minutes,
+                            ...(quiet ? { quietUntil: Date.now() + minutes * 60_000 } : {}),
+                          })
+                        }}
+                      />
+                      <em className="dshc-unit">分钟</em>
+                      <button
+                        type="button"
+                        className="dshc-switch"
+                        data-on={quiet ? '1' : '0'}
+                        aria-label="安静模式"
+                        onClick={() =>
+                          void update({
+                            quietUntil: quiet
+                              ? 0
+                              : Date.now() + quietMinutes * 60_000,
+                          })
+                        }
+                      />
+                    </span>
+                  </div>
+                  <div className="dshc-hint dshc-row-hint">
+                    {quiet
+                      ? `安静中，约 ${Math.max(1, Math.ceil((settings.quietUntil - Date.now()) / 60_000))} 分钟后自动恢复。`
+                      : `开启后 ${quietMinutes} 分钟内不提醒、不随机动作。`}
                   </div>
                   <div className="dshc-row">
                     <span>宠物位置</span>

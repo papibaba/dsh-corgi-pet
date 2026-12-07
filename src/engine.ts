@@ -56,6 +56,7 @@ const DEFAULT_SETTINGS: Settings = {
   sitIntervalMinutes: 60,
   actionIntervalMinutes: 5,
   quietUntil: 0,
+  quietMinutes: 60,
   port: Number.isFinite(DEFAULT_PORT) && DEFAULT_PORT > 0 ? DEFAULT_PORT : 43110,
   lowBalanceThreshold: 10,
   balanceRefreshSeconds: 60,
@@ -291,6 +292,7 @@ export class PetEngine {
       3600,
       Math.max(15, Math.round(Number(next.balanceRefreshSeconds) || 60)),
     )
+    next.quietMinutes = Math.min(480, Math.max(1, Math.round(Number(next.quietMinutes) || 60)))
     next.balanceMode = next.balanceMode === 'manual' ? 'manual' : 'auto'
     next.dshHome = typeof next.dshHome === 'string' ? next.dshHome.trim().slice(0, 500) : ''
     next.scanMaxSessions = Math.min(
@@ -1259,9 +1261,16 @@ export class PetEngine {
       return
     }
     if (action === 'quick-quiet') {
-      this.settings.quietUntil = Date.now() + 60 * 60_000
-      this.save()
-      this.pushBubble('info', '好，安静一小时。想提前结束就在设置里点一下。', [])
+      if (this.quiet()) {
+        this.settings.quietUntil = 0
+        this.save()
+        this.pushBubble('info', '好，不安静了。', [])
+      } else {
+        const minutes = Math.max(1, this.settings.quietMinutes || 60)
+        this.settings.quietUntil = Date.now() + minutes * 60_000
+        this.save()
+        this.pushBubble('info', `好，安静 ${minutes} 分钟。想提前结束就在设置里关掉。`, [])
+      }
       return
     }
 
@@ -1482,6 +1491,13 @@ export class PetEngine {
     if (typeof patch.water === 'boolean') next.water = patch.water
     if (typeof patch.sit === 'boolean') next.sit = patch.sit
     if (typeof patch.quietUntil === 'number') next.quietUntil = patch.quietUntil
+    if (typeof patch.quietMinutes === 'number') {
+      next.quietMinutes = Math.min(480, Math.max(1, Math.round(patch.quietMinutes)))
+      // 正在安静时改时长，从当前时刻按新时长重新计算，避免改了没反应。
+      if (typeof patch.quietUntil !== 'number' && next.quietUntil > Date.now()) {
+        next.quietUntil = Date.now() + next.quietMinutes * 60_000
+      }
+    }
     if (typeof patch.workStart === 'string' && /^\d{1,2}:\d{2}$/.test(patch.workStart)) next.workStart = patch.workStart
     if (typeof patch.workEnd === 'string' && /^\d{1,2}:\d{2}$/.test(patch.workEnd)) next.workEnd = patch.workEnd
     if (typeof patch.waterIntervalMinutes === 'number') {

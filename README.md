@@ -54,7 +54,7 @@
 不想自己构建的话，直接装 Release 里的预构建包（网页版）：
 
 ```bash
-dsh plugin --profile web add https://github.com/papibaba/dsh-corgi-pet/releases/download/v0.2.0/dsh-corgi-pet-0.2.0.tgz
+dsh plugin --profile web add https://github.com/papibaba/dsh-corgi-pet/releases/download/v0.2.1/dsh-corgi-pet-0.2.1.tgz
 ```
 
 桌面端：**设置 → 插件 → 市场**，收录后直接搜 `dsh-corgi-pet`；收录前可以在插件页用同一个 `.tgz` 地址安装。
@@ -151,7 +151,7 @@ DSH_CORGI_PET_PORT=43120 dsh web
 - 对话里的提醒识别（默认关）
 - 喝水提醒 / 久坐提醒
 - 工作时段、久坐间隔
-- 安静 1 小时
+- 安静模式：开关控制开始/结束，时长默认 60 分钟，可在设置里改
 - 低余额阈值、余额刷新间隔
 - 峰谷计价开关、高峰窗口、Flash / Pro 价格覆盖
 - 提醒计划列表：编辑、启停、删除、重复规则

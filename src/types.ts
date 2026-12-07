@@ -94,6 +94,8 @@ export interface Settings {
   actionIntervalMinutes: number
   /** 安静模式截止时间戳；0 表示不安静。 */
   quietUntil: number
+  /** 安静模式时长（分钟），下次开启时按这个时长计算。 */
+  quietMinutes: number
   /** 本地桥端口，客户端按这个端口轮询。 */
   port: number
   /** 余额低于该值（元）时提示一次。 */

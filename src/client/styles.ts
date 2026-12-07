@@ -310,6 +310,8 @@ export const CSS = `
   border:1px solid transparent; background:transparent; color:var(--dshc-muted); cursor:pointer;
 }
 .dshc-quick:hover,.dshc-quick:focus-visible{background:#F6EFE4; color:var(--dshc-ink); outline:none}
+.dshc-quick:disabled{opacity:.35; cursor:not-allowed}
+.dshc-quick:disabled:hover,.dshc-quick:disabled:focus-visible{background:transparent; color:var(--dshc-muted)}
 .dshc-quick.strong{color:var(--dshc-tan-d); font-weight:600}
 
 .dshc-panel{
@@ -456,6 +458,8 @@ export const CSS = `
   border:1px solid var(--dshc-line); border-radius:8px; background:#fff; color:var(--dshc-ink);
 }
 .dshc-hint{font-size:10.5px; color:var(--dshc-muted); line-height:1.5}
+.dshc-unit{font-style:normal; font-size:11px; color:var(--dshc-muted); margin-right:2px}
+.dshc-row-hint{margin:-2px 0 8px}
 .dshc-inline{display:flex; align-items:center; gap:8px}
 .dshc-inline > input{
   flex:1; min-width:0; height:34px; font:inherit; font-size:12px; padding:6px 10px;
