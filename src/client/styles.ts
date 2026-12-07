@@ -427,6 +427,15 @@ export const CSS = `
   cursor:pointer; padding:4px 6px; border-radius:6px;
 }
 .dshc-panel-head button:hover{background:#F4EDE2; color:var(--dshc-ink)}
+/* 收起按钮：给足命中区域，并补上键盘焦点环 */
+.dshc-panel .dshc-panel-close{
+  font:inherit; font-size:12px; min-height:30px; padding:5px 12px; border-radius:8px;
+  border:1px solid transparent; background:none; color:var(--dshc-muted); cursor:pointer;
+}
+.dshc-panel .dshc-panel-close:hover{background:#F4EDE2; color:var(--dshc-ink)}
+.dshc-panel .dshc-panel-close:focus-visible{
+  outline:2px solid var(--dshc-tan); outline-offset:2px;
+}
 .dshc-tabs{display:flex; gap:4px; padding:4px 14px 0; flex:none; border-bottom:1px solid #F3EDE3}
 .dshc-tab{
   font:inherit; font-size:12.5px; padding:8px 16px; cursor:pointer; margin-bottom:-1px;

@@ -1087,7 +1087,7 @@ export function PetOverlay(): React.ReactElement {
         <div className="dshc-panel dshc-billing">
           <h4>
             嗨皮 · 账单
-            <button type="button" onClick={() => setPanel(false)}>
+            <button type="button" className="dshc-panel-close" onClick={() => setPanel(false)}>
               收起
             </button>
           </h4>
@@ -1174,7 +1174,7 @@ export function PetOverlay(): React.ReactElement {
           <div className="dshc-panel dshc-settings" role="dialog" aria-label="嗨皮设置">
             <div className="dshc-panel-head">
               <h4>嗨皮 · 设置</h4>
-              <button type="button" onClick={() => setPanel(false)}>
+              <button type="button" className="dshc-panel-close" onClick={() => setPanel(false)}>
                 收起
               </button>
             </div>

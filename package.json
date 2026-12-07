@@ -1,6 +1,6 @@
 {
   "name": "dsh-corgi-pet",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "嗨皮 · 桌面柯基：DeepSeek Harness 桌宠插件（悬浮窗、agent 状态感知、喝水/久坐提醒、对话里的提醒识别）",
   "keywords": [
     "deepseek-harness",
