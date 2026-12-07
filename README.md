@@ -54,7 +54,7 @@
 不想自己构建的话，直接装 Release 里的预构建包（网页版）：
 
 ```bash
-dsh plugin --profile web add https://github.com/papibaba/dsh-corgi-pet/releases/download/v0.1.0/dsh-corgi-pet-0.1.0.tgz
+dsh plugin --profile web add https://github.com/papibaba/dsh-corgi-pet/releases/download/v0.2.0/dsh-corgi-pet-0.2.0.tgz
 ```
 
 桌面端：**设置 → 插件 → 市场**，收录后直接搜 `dsh-corgi-pet`；收录前可以在插件页用同一个 `.tgz` 地址安装。
